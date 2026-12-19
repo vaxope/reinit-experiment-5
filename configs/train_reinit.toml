@@ -25,7 +25,10 @@
 [run]
 # Name of the run: output folder runs/<name>/ and the checkpoint folder name. DAPO values decided
 # 2026-11-27; the name stays unless a value changes before the run starts (then a new name).
-name = "train_reinit_4b_dapo_v1"
+# v2 (2026-12-19, never run before these changes) = v1 with presence_penalty 0.0 instead of 1.5
+# ([sampling]), the rewritten prompts, the 8,192-token cap with the penalty from 2,048 tokens
+# ([rollout], [overlong]) and 8 questions x 32 answers per step ([rollout]).
+name = "train_reinit_4b_dapo_v2"
 # Megatron's global seed | 1234 | slime default (`--seed`), as Experiment-3.
 seed = 1234
 # Steps to run (`--num-rollout`): one step = one batch of rollouts + one optimizer update.
@@ -122,8 +125,10 @@ incorrect = 0.0
 # added to the correctness reward. A truncated answer (length = L) gets incorrect - penalty_factor.
 # mode | "soft_punish" or "none" | DAPO paper | DECIDED (user, 2026-11-27: keep the placeholders as final).
 mode = "soft_punish"
-# buffer_len | 4,096 tokens | DAPO paper (4,096 on a 20,480 limit) | DECIDED (user, 2026-11-27: keep the placeholders as final).
-buffer_len = 4096
+# buffer_len | 6,144 tokens | user, 2026-12-19 (was 4,096, the DAPO paper's): with the 8,192 cap the
+# penalty starts at 8,192 - 6,144 = 2,048 tokens and grows to -1 at the cap (4,096 tokens: -0.33).
+# The reinit prompt asks for an analysis under 1,000 tokens, so an answer that follows it is free.
+buffer_len = 6144
 # penalty_factor | 1.0 | DAPO paper | DECIDED (user, 2026-11-27: keep the placeholders as final).
 penalty_factor = 1.0
 
@@ -131,31 +136,36 @@ penalty_factor = 1.0
 # Rollout sampling = the control run's sampling, exactly. src/train_args.py refuses any difference
 # from the control config. temperature / top_p / top_k go to slime's flags; min_p and the
 # penalties are added by src/slime_hooks.py.
+# Both penalties must be off (train_args.check_trainable_sampling, 2026-12-19): slime's trainer does
+# not apply them when it computes log-probs. top_k is accounted for only through the kept-token set
+# SGLang returns when top_p < 1 (sglang-top_p.patch keeps rank < top_k AND the top_p nucleus).
 temperature = 1.0
 top_p = 0.95
 top_k = 20
 min_p = 0.0
-presence_penalty = 1.5
+presence_penalty = 0.0
 repetition_penalty = 1.0
 
 [rollout]
-# Unchanged from Experiment-3 (user, 2026-11-17).
-# Answers per question (the group) | 8.
-n_samples_per_prompt = 8
-# Questions per step | 16. With dynamic sampling, the 16 groups KEPT (some answers right, some wrong).
-rollout_batch_size = 16
-# Answers per optimizer update | 16 x 8 = 128 | one update per step (checked).
-global_batch_size = 128
-# Longest answer | 32,768 tokens | user, 2026-11-17.
-max_response_len = 32768
-# Longest prompt | 2,304 tokens | user, 2026-11-27 (was 2,048, Experiment-3). The few-shot reinit
-# prompt (branch few_shot_examples, c4d025e) adds 536 tokens: the longest of the 5,733 training +
-# validation prompts is then 2,156 (4B tokenizer), 1 over 2,048. 2,304 = 2,048 + 256 leaves ~150
-# tokens of room for wording changes. Costs nothing: 2,304 + 32,768 = 35,072 still fits
+# Answers per question (the group) | 32 | user, 2026-12-19 (was 8, Experiment-3): a steadier
+# group-normalised advantage, and fewer groups dropped for being all right or all wrong.
+n_samples_per_prompt = 32
+# Questions per step | 8 | 2026-12-19 (was 16). With dynamic sampling, the 8 groups KEPT (some answers
+# right, some wrong). 4 would keep the old 128-answer batch, but with very few questions per update.
+rollout_batch_size = 8
+# Answers per optimizer update | 8 x 32 = 256 (was 128) | one update per step (checked).
+global_batch_size = 256
+# Longest answer | 8,192 tokens | user, 2026-12-19 (was 32,768): control reinit answers averaged
+# 3,000-4,000 tokens, so 8,192 leaves room early in training. The GPQA evaluation keeps its 81,920 cap.
+max_response_len = 8192
+# Longest prompt | 2,560 tokens | 2026-12-19 (was 2,304; 2,048 in Experiment-3). The reinit prompt
+# rewritten that day is 166 tokens longer (4B tokenizer), so the longest of the 5,733 training +
+# validation prompts goes from 2,156 to about 2,322 (ESTIMATE until src/train_prep.py reruns).
+# 2,560 = 2,048 + 512 leaves ~240 tokens of room. Costs nothing: 2,560 + 8,192 = 10,752 fits
 # [hardware] max_tokens_per_gpu (36,864; checked), so the memory estimate is unchanged.
 # src/train_prep.py refuses longer prompts; train_args.check_data refuses data whose longest
 # prompt exceeds this.
-max_prompt_len = 2304
+max_prompt_len = 2560
 # Shuffle question order each epoch, with this seed | slime default 42.
 shuffle = true
 shuffle_seed = 42
@@ -186,11 +196,12 @@ per_token_loss = true
 # starting another round when candidates run short (fewer rounds, but some no-signal groups).
 dynamic_sampling = true
 dynamic_sampling_filter = "src.dapo_filters.check_correctness_varies"
-# Questions sampled per round while filling the batch | 32 (2 x rollout_batch_size) | decided 2026-11-27 |
+# Questions sampled per round while filling the batch | 16 (2 x rollout_batch_size, the 2026-11-27
+# rule; was 32 at 16 questions per step) |
 # --over-sampling-batch-size; must be >= rollout_batch_size.
-over_sampling_batch_size = 32
+over_sampling_batch_size = 16
 # Stop the run when this many finished groups IN A ROW had no learning signal (all right or all
-# wrong) | 160 = 5 sampling rounds of over_sampling_batch_size | review 2026-11-27: slime keeps
+# wrong) | 160 = 10 sampling rounds of over_sampling_batch_size | review 2026-11-27: slime keeps
 # sampling with no round limit, so wrong start weights or a broken weight push (every answer
 # unparsable, all groups "all_wrong") or a collapsed model would spin until the job's time limit
 # (simulated: 1,600 groups dropped, nothing kept). src/dapo_filters.py raises instead, which ends
@@ -199,7 +210,7 @@ over_sampling_batch_size = 32
 max_consecutive_dropped_groups = 160
 # KL penalty | off | DAPO drops it (Experiment-3 had k3 0.001); decided 2026-11-27 | --use-kl-loss.
 use_kl_loss = false
-kl_loss_type = "k3"
+kl_loss_type = "k3"   # read only when use_kl_loss = true (neither passed to slime nor compared while off)
 kl_loss_coef = 0.0
 # Not part of DAPO; listed so the checks keep them off.
 entropy_coef = 0.0
@@ -225,7 +236,7 @@ clip_grad = 1.0
 # [checkpoint] save_interval (src/pick_checkpoint.py): validation passes at steps 0/10/20/30/40.
 interval = 10
 n_samples_per_prompt = 1
-max_response_len = 32768
+max_response_len = 8192   # must equal [rollout] max_response_len (checked)
 name = "supergpqa_val"
 
 [checkpoint]
@@ -249,6 +260,8 @@ disk_budget_gb = 400
 # (slime.rollout.fully_async_rollout) is refused by src/train_args.py for now: no evaluation mode
 # at 79aa41a, so checkpoints could not be chosen on validation.
 rollout_mode = "sync"
+# Nodes for training (--actor-num-nodes) | 1 | one GH200 node holds training and generation (checked).
+actor_num_nodes = 1
 # GPUs for Megatron training (--actor-num-gpus-per-node) | 2 | user, 2026-11-22.
 actor_num_gpus = 2
 # GPUs for SGLang generation (--rollout-num-gpus) | 2 | user, 2026-11-22.
@@ -304,10 +317,13 @@ sglang_mem_fraction_static = 0.7
 # (no FA3 in the arm64 image; smoke jobs 3611059 and 3633318).
 sglang_attention_backend = "flashinfer"
 sglang_mm_attention_backend = "triton_attn"
-# Tokens per micro-batch per training GPU | 36,864 (Experiment-3: one 2,048 + 32,768 sequence; now 2,304 + 32,768 = 35,072 fits) |
+# Tokens per micro-batch per training GPU | 36,864 (Experiment-3; one full sequence is now 2,560 + 8,192 = 10,752, so several are packed together) |
 # must be >= max_prompt_len + max_response_len (checked): a longer sequence would sit alone in
 # its own bigger micro-batch (slime dp_schedule), outside the memory estimate.
 max_tokens_per_gpu = 36864
+# Pack answers into micro-batches by token count (--use-dynamic-batch-size) | true | slime reads
+# max_tokens_per_gpu only when this is on (checked).
+use_dynamic_batch_size = true
 log_probs_chunk_size = 1024
 recompute_granularity = "full"
 recompute_method = "uniform"
@@ -356,7 +372,8 @@ min_train_min = 30
 # `submit.sh full <control_run_id>` (generate.py resumes; nothing is lost).
 control_run_in_job = true
 # Run id of that control run | user/CLAUDE.md naming (new model + new prompts = new name).
-control_run_id = "control_4b_v1"
+# v2 (2026-12-19): presence_penalty 0.0; control_4b_v1 sampled with 1.5, so it is not comparable.
+control_run_id = "control_4b_v2"
 # Most minutes the in-job control run may take before it is stopped (SIGTERM: generate.py saves
 # what it has; the rest resumes later) | 240 | ESTIMATE: control_v1 (2B, 1 GPU) took 54 min; the 4B on
 # 4 copies should take about as long. 240 caps the damage of a hang at 4 h of the training job.
@@ -368,11 +385,11 @@ control_max_min = 240
 steps = 2
 # Worst-case memory test | the first answer of each of the first N groups of the run ignores the
 # end-of-text token and runs to [rollout] max_response_len (SGLang `ignore_eos`), so step 1 trains
-# on full-length sequences (34,816 tokens) | N = 32 = [algorithm] over_sampling_batch_size, i.e.
+# on full-length sequences (up to 2,560 + 8,192 = 10,752 tokens, several per micro-batch) | N = 16 = [algorithm] over_sampling_batch_size, i.e.
 # every group of the first sampling round | smoke run ONLY (src/slime_hooks.py reads it from
 # $GAR_SMOKE_FORCE_MAX_LEN_GROUPS, which only smoke_train.sh sets); src/check_smoke.py requires a
 # full-length answer in a group step 1 trained on. Its checkpoint is deleted after the run.
-force_max_len_groups = 32
+force_max_len_groups = 16
 eval_questions = 16
 serve_questions = 1
 serve_max_new_tokens = 2048

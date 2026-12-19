@@ -24,6 +24,8 @@
 #   5. if the control run ([job] control_run_id) is scored: src/compare_runs.py and
 #      src/compare_trajectories.py, written to runs/<run id>/compare_with_<control>.md and
 #      .._trajectories.md (the headline tables, from the two scored.jsonl files). Never fails the job.
+# Exit status: generate.py's if it failed (3 = some generations logged errors), else check_run's, so
+# an incomplete or inconsistent run ends as a FAILED Slurm job (resubmit to resume; audit 2026-12-09).
 # Port of Experiment-3 @ 97e4706. Changes: the control config comes from the training config
 # (the 4B control, not the default file of the time), 4 GPUs (one model copy per GPU).
 #SBATCH --job-name=gar-eval-trained
@@ -67,7 +69,16 @@ echo "[eval] step $STEP: $ITER_DIR -> $EVAL_DIR, run id $RUN_ID, control config 
 
 # ---- 2
 if [ -f "$EVAL_DIR/gar_checkpoint.json" ]; then
-  echo "[eval] $EVAL_DIR already converted and checked: skipping conversion"
+  # Reuse only a conversion of THIS Megatron checkpoint, made after its last change (a resumed run
+  # may re-save the same step; audit 2026-12-09).
+  MADE_FROM="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["source"]["iter_dir"])' "$EVAL_DIR/gar_checkpoint.json")"
+  if [ "$MADE_FROM" != "$ITER_DIR" ]; then
+    echo "[eval] $EVAL_DIR was converted from $MADE_FROM, not $ITER_DIR: delete it yourself and resubmit"; exit 1
+  fi
+  if [ -n "$(find "$ITER_DIR" -newer "$EVAL_DIR/gar_checkpoint.json" -print -quit)" ]; then
+    echo "[eval] $ITER_DIR changed after $EVAL_DIR was converted: delete $EVAL_DIR yourself and resubmit"; exit 1
+  fi
+  echo "[eval] $EVAL_DIR already converted and checked from $ITER_DIR: skipping conversion"
 elif [ -e "$EVAL_DIR" ]; then
   echo "[eval] $EVAL_DIR exists without gar_checkpoint.json; delete it yourself and resubmit"; exit 1
 else
@@ -101,8 +112,9 @@ echo "[eval] generation exited with status $GEN"
 # ---- 4 (also after errors: errors are records and are counted; a time limit never reaches here)
 source scripts/deltaai/common.sh
 HF_HUB_OFFLINE=1 run python3 -m src.score "runs/$RUN_ID/generations.jsonl" --config "$CONTROL_CONFIG" --overwrite
-HF_HUB_OFFLINE=1 run python3 -m src.check_run "runs/$RUN_ID" --config "$CONTROL_CONFIG" \
-  || echo "[eval] check_run reported problems (see above)"
+CHECK_RUN=0
+HF_HUB_OFFLINE=1 run python3 -m src.check_run "runs/$RUN_ID" --config "$CONTROL_CONFIG" || CHECK_RUN=$?
+if [ "$CHECK_RUN" -ne 0 ]; then echo "[eval] check_run reported problems (see above): this job will exit non-zero"; fi
 
 # ---- 5 (comparison with the control run; reported, never fatal)
 CTL_ID="$(cfg_value "$CFG" job control_run_id)"
@@ -116,5 +128,6 @@ if [ -f "runs/$CTL_ID/scored.jsonl" ] && [ -f "runs/$RUN_ID/scored.jsonl" ]; the
 else
   echo "[eval] control run $CTL_ID not scored yet: compare later with python3 -m src.compare_runs runs/$CTL_ID runs/$RUN_ID"
 fi
-echo "[eval] $(date -u +%FT%TZ) done: runs/$RUN_ID/summary.md"
+echo "[eval] $(date -u +%FT%TZ) done: runs/$RUN_ID/summary.md (generation status $GEN, check_run status $CHECK_RUN)"
+if [ "$GEN" -eq 0 ]; then exit "$CHECK_RUN"; fi
 exit "$GEN"

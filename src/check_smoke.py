@@ -4,8 +4,8 @@ Purpose : the smoke run (scripts/deltaai/smoke_train.sh) runs real slime trainin
           (2). train.py exiting with status 0 is not enough: it must also have produced what the
           long run relies on. This check reads the answers src/reward.py logged and requires:
             1. every training step 1..steps logged, each with the full batch. Without dynamic
-               sampling: exactly [rollout] global_batch_size answers (128) in rollout_batch_size
-               groups (16) of n_samples_per_prompt (8). With DAPO dynamic sampling ([algorithm],
+               sampling: exactly [rollout] global_batch_size answers (256) in rollout_batch_size
+               groups (8) of n_samples_per_prompt (32). With DAPO dynamic sampling ([algorithm],
                2026-11-24) slime generates MORE and drops groups whose rewards are all equal, and
                the log has every answer that was scored (dropped groups too, and groups cut short
                when the batch filled). Then: at least rollout_batch_size complete groups WITH a
@@ -85,7 +85,10 @@ def check(rollout_dir: Path, cfg: dict) -> list[tuple[bool, str]]:
     unversioned = sum(updates_done(r) is None for r in recs)
     out.append((unversioned == 0, f"weight version on every answer ({unversioned} of {len(recs)} without)"))
 
-    rep = report(rollout_dir, sc)
+    try:
+        rep = report(rollout_dir, sc)
+    except ValueError:   # answers without a weight version: steps unknown (already failed above)
+        rep = {"train": {}, "validation": []}
     got = sorted(rep["train"])
     out.append((got == list(range(1, steps + 1)), f"training steps logged {got} (from weight versions), "
                                                   f"expected 1..{steps}"))
@@ -102,7 +105,7 @@ def check(rollout_dir: Path, cfg: dict) -> list[tuple[bool, str]]:
             out.append((ok, f"step {s}: {n} answers in {ng} groups ({full} full), "
                             f"expected {batch} in {n_groups} groups of {k}"))
     # (steps are numbered from the weight version, so "step 2 logged" with every answer versioned
-    # means: 128 answers generated with the weights after 1 update, i.e. the push reached SGLang)
+    # means: a batch of answers generated with the weights after 1 update, i.e. the push reached SGLang)
 
     val_steps = [(r["step"], r["n"]) for r in rep["validation"]]
     out.append((val_steps == [(0, n_val), (steps, n_val)],
@@ -114,6 +117,13 @@ def check(rollout_dir: Path, cfg: dict) -> list[tuple[bool, str]]:
         full = sum(any((r.get("n_output_tokens") or 0) >= limit for r in g) for g in kept_groups(step1, k))
         out.append((full > 0, f"worst-case memory: {full} trained group(s) in step 1 with a {limit:,}-token answer "
                               f"(forced in the first {n_force} groups), expected >= 1"))
+
+    # src/dapo_filters.py (the 160-dropped-groups stop rule) and src/slime_hooks.py (smoke forcing)
+    # count in module memory, so they hold only if one process runs every rollout; reward.py writes
+    # one log file per process (audit 2026-12-09).
+    n_files = len(list(Path(rollout_dir).glob("rollouts_*.jsonl")))
+    out.append((n_files == 1, f"rollouts logged by {n_files} process(es), expected 1 (per-process counters: "
+                              "dynamic-sampling stop rule, smoke forcing)"))
 
     bad = sum(not reward_ok(r, cfg) for r in recs)
     out.append((bad == 0, f"rewards = correctness {sorted({cfg['reward']['correct'], cfg['reward']['incorrect']})} "

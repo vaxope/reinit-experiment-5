@@ -1,11 +1,12 @@
 """Tests for src/compare_trajectories.py on synthetic records (no GPQA text).
 Run: python3 tests/run_all.py  (standard library only)."""
 from src import compare_trajectories as ct
+from src.compare_runs import SAME_FIELDS
 
 
 def _r(qid, s, mode, text, gold="B", correct=None, letter=None, lenient=None, tokens=100, truncated=False):
     letter = letter if letter is not None else lenient
-    return {"qid": qid, "sample_idx": s, "mode": mode, "output_text": text, "gold": gold,
+    return {**{k: "same" for k in SAME_FIELDS}, "qid": qid, "sample_idx": s, "mode": mode, "output_text": text, "gold": gold,
             "correct": bool(correct), "extracted_answer": letter, "lenient_answer": lenient,
             "n_output_tokens": tokens, "truncated": truncated,
             "outcome": "truncated" if truncated else ("correct" if correct else "wrong")}

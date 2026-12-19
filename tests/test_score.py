@@ -131,3 +131,25 @@ def test_summary_has_lenient_accuracy():
 def test_lenient_rule_name_in_config_matches_code():
     from src import extract
     assert CFG["scoring"]["lenient_rule"] == extract.LENIENT_RULE_NAME
+
+
+def test_repetition_rate_and_loop_count():
+    assert score.repetition_rate(None, 4) is None and score.repetition_rate([1, 2], 4) is None
+    assert score.repetition_rate(list(range(10)), 4) == 0.0              # no window repeats
+    loop = [1, 2, 3] * 10                                                 # one sentence re-emitted
+    assert score.repetition_rate(loop, 3) == (28 - 3) / 28                # all windows after the first 3 repeat
+    r = score.score_record(rec("correct", "reinit"), CFG)
+    assert r["n_analysis_open_tags"] == 0 and r["n_analysis_close_tags"] == 1
+    d = score.summarize_mode([r], 0.95, CFG["scoring"]["loop_threshold"])
+    assert d["n_reopened_analysis"] == 0                                 # (fake ids repeat by construction)
+    assert d["n_looping"] == int(r["repetition_rate"] >= CFG["scoring"]["loop_threshold"])
+
+
+def test_strict_v2_counts_a_correct_strict_field_even_when_v3_disagrees():
+    r = rec("correct", "default")
+    gold = r["gold"]
+    other = next(L for L in "ABCD" if L != gold)
+    r["output_text"] = f'work\n"answer": "{gold}"\nAnswer: {other}'      # v3 takes the later answer line
+    s = score.score_record(r, CFG)
+    assert s["outcome"] == "wrong" and s["extraction_detail"]["strict_letter"] == gold
+    assert score.summarize_mode([s], 0.95)["n_correct_strict_v2"] == 1

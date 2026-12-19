@@ -7,8 +7,9 @@ Inputs  : runs/<run_id>/ (generations.jsonl, run_meta.jsonl), configs/control.to
           data/gpqa_diamond.jsonl (to rebuild every prompt and compare).
 Pipeline: generate.py -> [check_run] -> score.py -> viewer
 Checks  (FAIL):
-  - run_meta: every job segment has a start and an end event; one config hash throughout
-  - every record has all schema fields, a known mode, and no error
+  - run_meta: at least one start event; one config hash throughout
+  - every record has all schema fields, a known mode, and no error (an error record that a
+    later retry of the same key replaced is only a warning, as score.py keeps the latest record)
   - input_text == prompts.build_text(...) rebuilt from the data file with the logged option
     order, and gold letter consistent with that order
   - input_token_ids == tokenizer(input_text) (if transformers is available)
@@ -17,7 +18,8 @@ Checks  (FAIL):
   - think mode: n_think_tokens counts up to the first </think>; other modes: 0
   - reinit mode: n_analysis_tokens counts up to the first </analysis>; other modes: 0
   - every planned (qid, sample, mode) of the run is present exactly once
-Warnings (do not fail): server text differs from our decode; think/reinit output that stopped
+  - no <|im_end|> before the last output token (generation did not continue past the turn's end)
+Warnings (do not fail): a job segment without its end event; a "stop" that did not end on <|im_end|>; server text differs from our decode; think/reinit output that stopped
 without closing its block; </think> in default or reinit output; truncations.
 Usage: python -m src.check_run runs/<run_id>
 """
@@ -32,7 +34,12 @@ from pathlib import Path
 from src import prompts
 from src.config import REPO_ROOT, load_config
 from src.data import load_questions
+from src.score import job_segments, read_jsonl
 from src.schema import GENERATION_FIELDS
+
+# The chat template's end-of-turn token. No stop token is sent with a request, so generation ends on
+# SGLang's default (the model's end tokens); these checks show it really ended at the turn's end.
+TURN_END = "<|im_end|>"
 
 
 def main(argv=None) -> int:
@@ -50,16 +57,27 @@ def main(argv=None) -> int:
     def warn(msg): warns.append(msg)
 
     # --- run metadata
-    meta = [json.loads(l) for l in (run_dir / "run_meta.jsonl").read_text().splitlines() if l.strip()]
-    starts = [m for m in meta if m["event"] == "start"]
-    ends = [m for m in meta if m["event"] == "end"]
+    if not (run_dir / "run_meta.jsonl").exists():
+        print(f"FAIL: {run_dir / 'run_meta.jsonl'} is missing")
+        return 1
+    meta, bad_meta = read_jsonl(run_dir / "run_meta.jsonl")   # a killed job may leave a half line
+    if bad_meta:
+        warn(f"run_meta.jsonl: {len(bad_meta)} unreadable line(s) skipped (lines {[b['line'] for b in bad_meta]})")
+    starts = [m for m in meta if m.get("event") == "start"]
+    if not starts:
+        print("FAIL: run_meta.jsonl has no start event")
+        return 1
+    ends = [m for m in meta if m.get("event") == "end"]
     if n_stall := sum(bool(m.get("stalled")) for m in ends):
         warn(f"{n_stall} job segment(s) were stopped by the stall guard (server stopped generating)")
     if n_int := sum(bool(m.get("interrupted")) and not m.get("stalled") for m in ends):
         warn(f"{n_int} job segment(s) were interrupted by SIGTERM (time limit) and resumed")
-    if len(starts) != len(ends):
-        warn(f"{len(starts)} start events but {len(ends)} end events (a job segment was killed before finishing)")
-    if len({m["config_sha256"] for m in starts}) != 1:
+    pairs, stray = job_segments(meta)
+    if n_killed := sum(end is None for _, end in pairs):
+        warn(f"{n_killed} of {len(pairs)} job segment(s) have no end event (killed before finishing)")
+    if stray:
+        warn(f"{stray} end event(s) do not belong to the job segment before them")
+    if len({m.get("config_sha256") for m in starts}) != 1:
         fail("run_meta: more than one config hash in this run")
     last = starts[-1]
     print(f"run {last['run_id']}: {len(starts)} segment(s), sglang {last.get('sglang_version')}, "
@@ -76,19 +94,25 @@ def main(argv=None) -> int:
         from transformers import AutoTokenizer
         tok = AutoTokenizer.from_pretrained(cfg["model"]["name"], revision=cfg["model"]["revision"])
         think_close = tok.convert_tokens_to_ids("</think>")
+        turn_end = tok.convert_tokens_to_ids(TURN_END)
     except Exception as e:
-        tok, think_close = None, None
+        tok, think_close, turn_end = None, None, None
         warn(f"tokenizer not available ({type(e).__name__}); token-id checks skipped")
 
     salt = cfg["prompt"]["shuffle_salt"]
-    for r in recs:
+    last_attempt = {(r.get("qid"), r.get("sample_idx"), r.get("mode")): i for i, r in enumerate(recs)}
+    for i, r in enumerate(recs):
         k = f"{r.get('qid')}/s{r.get('sample_idx')}/{r.get('mode')}"
         if missing := [f for f in GENERATION_FIELDS if f not in r]:
             fail(f"{k}: missing fields {missing}"); continue
         if r["mode"] not in cfg["prompt"]["modes"]:
             fail(f"{k}: unknown mode")
         if r["error"]:
-            fail(f"{k}: error: {r['error'][:200]}"); continue
+            if last_attempt[(r["qid"], r["sample_idx"], r["mode"])] != i:
+                warn(f"{k}: an earlier attempt failed ({r['error'][:80]}); a later retry replaced it")
+            else:
+                fail(f"{k}: error: {r['error'][:200]}")
+            continue
         q = questions.get(r["qid"])
         if q is None:
             fail(f"{k}: qid not in data file")
@@ -104,6 +128,12 @@ def main(argv=None) -> int:
             fail(f"{k}: token counts differ from id list lengths")
         if r["finish_reason"] not in ("stop", "length"):
             fail(f"{k}: finish_reason {r['finish_reason']!r}")
+        if turn_end is not None and r["output_token_ids"]:
+            ids = r["output_token_ids"]
+            if turn_end in ids[:-1]:   # the turn ended, yet generation went on (a new turn or more text)
+                fail(f"{k}: {TURN_END} at token {ids.index(turn_end)} of {len(ids)}: output continued past the turn's end")
+            elif r["finish_reason"] == "stop" and ids[-1] != turn_end:
+                warn(f"{k}: stopped on token {ids[-1]}, not {TURN_END}")
         chk = r.get("response_checks") or {}
         if chk.get("completion_tokens_match") is False or chk.get("prompt_tokens_match") is False:
             fail(f"{k}: SGLang token counts disagree with ours")

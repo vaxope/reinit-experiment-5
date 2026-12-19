@@ -1,9 +1,10 @@
-"""Per-step summary of a GRPO training run, from the answers src/reward.py logged.
+"""Per-step summary of a DAPO training run, from the answers src/reward.py logged.
 
 Purpose : show what training did, step by step, with numbers only from the rollout log:
-            training steps  answers, mean reward (= rule-v3 accuracy: reward is 1/0), lenient
-                            accuracy, the gap between them (right letter in a shape rule v3
-                            does not accept), groups with no learning signal (all 8 answers right
+            training steps  answers (every group sampled in the step: the ones trained on and the
+                            ones dynamic sampling dropped), mean reward (correctness 1/0 plus the overlong
+                            penalty, so it can be below the accuracy), rule-v3 accuracy, lenient accuracy, the gap between them (right letter in a shape rule v3
+                            does not accept), groups with no learning signal (all answers right
                             or all wrong: DAPO's dynamic sampling drops them), answers
                             with an answer field at all, <analysis> closed, truncated, output
                             tokens (median, p90);
@@ -11,9 +12,9 @@ Purpose : show what training did, step by step, with numbers only from the rollo
           Works on a partial log (a run still going), so it can be read mid-training.
 Steps   : the weight version each answer was generated with (slime +1 per weight update, the first
           push = 1; see src/pick_checkpoint.py): training step k (1-based) is generated with
-          version k; validation after k updates has version k + 1. Without versions, training
-          records are split in time order into blocks of [rollout] global batch (128), between the
-          validation passes.
+          version k; validation after k updates has version k + 1. Records without versions are
+          refused: with DAPO dynamic sampling a step logs a varying number of answers (kept and
+          dropped groups), so no fixed block size recovers the steps (audit 2026-12-09).
 Inputs  : runs/<run>/rollouts/rollouts_*.jsonl; configs/train_reinit.toml.
 Output  : Markdown tables on stdout (--every N prints every N-th training step, plus the last);
           --json for machine use. Reads only.
@@ -36,14 +37,18 @@ EXTRA = ("group_index", "reward", "extracted_answer", "analysis_closed")
 
 
 def training_steps(recs: list[dict], batch: int) -> dict[int, list[dict]]:
-    """Training records by 1-based step: from the weight version, else blocks of `batch` in time order."""
+    """Training records by 1-based step, from the weight version each answer was generated with.
+    (`batch` is unused since 2026-12-09; kept so callers need no change.)"""
     train = [r for r in recs if r["split"] != "eval"]
     if train and all(updates_done(r) is not None for r in train):
         steps = defaultdict(list)
         for r in train:
             steps[updates_done(r) + 1].append(r)
         return dict(steps)
-    return {i // batch + 1: train[i:i + batch] for i in range(0, len(train), batch)}
+    if not train:
+        return {}
+    raise ValueError(f"{sum(updates_done(r) is None for r in train)} training answers have no weight version: "
+                     "steps cannot be told apart (dynamic sampling logs a varying number per step)")
 
 
 def step_stats(rs: list[dict], group_size: int) -> dict:
@@ -51,7 +56,7 @@ def step_stats(rs: list[dict], group_size: int) -> dict:
     toks = [r["n_output_tokens"] or 0 for r in rs]
     groups = defaultdict(list)
     for i, r in enumerate(rs):
-        # slime's group_index identifies the 8 answers to one prompt; else question id
+        # slime's group_index identifies the answers to one prompt; else question id
         # correctness, not reward: the overlong penalty makes rewards differ inside all-wrong groups,
         # and DAPO's dynamic sampling (src/dapo_filters.py) decides on right/wrong
         groups[r.get("group_index") if r.get("group_index") is not None else r["qid"]].append(bool(r["correct"]))
@@ -83,13 +88,14 @@ def markdown(rep: dict, every: int) -> str:
     steps = sorted(rep["train"])
     shown = [s for s in steps if s % every == 0 or s in (steps[0], steps[-1])] if steps else []
     out = [f"**Training** ({len(steps)} steps logged; group size {rep['group_size']}, "
-           f"{rep['batch']} answers per step; showing every {every}).", "",
-           "| Step | Answers | Mean reward (= v3 acc.) | Lenient acc. | Format gap | Groups with no signal | "
+           f"{rep['batch']} answers trained on per step; the columns cover every answer sampled, dropped groups "
+           f"included; showing every {every}).", "",
+           "| Step | Answers sampled | Mean reward (incl. overlong penalty) | Accuracy (v3) | Lenient acc. | Format gap | Groups with no signal | "
            "Answer found | Analysis closed | Truncated | Median tokens | p90 tokens |",
-           "|---|---|---|---|---|---|---|---|---|---|---|"]
+           "|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for s in shown:
         r = rep["train"][s]
-        out.append(f"| {s} | {r['n']} | {r['mean_reward']:.3f} | {pct(r['accuracy_lenient'])} | "
+        out.append(f"| {s} | {r['n']} | {r['mean_reward']:.3f} | {pct(r['accuracy'])} | {pct(r['accuracy_lenient'])} | "
                    f"{100 * r['format_gap']:+.1f} pp | {r['groups_no_signal']}/{r['n_groups']} | "
                    f"{pct(r['answer_found'])} | {pct(r['analysis_closed'])} | {pct(r['truncation_rate'])} | "
                    f"{r['tokens_median']:,.0f} | {r['tokens_p90']:,.0f} |")

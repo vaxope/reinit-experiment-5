@@ -68,7 +68,7 @@ n_options = 4
 shuffle_salt = "gpqa-control-v1"
 
 [sampling]
-# STATUS: CONFIRMED by the user 2026-11-13. Only used later by src/generate.py.
+# STATUS: CONFIRMED by the user 2026-11-13; presence_penalty changed 1.5 -> 0.0 on 2026-12-19 (below).
 # ONE setting for ALL modes, so the only difference between think and default is the
 # assistant prefix (and reinit differs only by its prompt). Values = Qwen3.5-4B model card
 # @ 851bf6e8, "thinking mode for general tasks" (the same values the 2B card gave):
@@ -77,12 +77,18 @@ shuffle_salt = "gpqa-control-v1"
 # these values, its Best Practices list gives top_p=1.0, top_k=40, presence_penalty=2.0. The
 # latter is deliberately NOT used (one setting for all modes). Watch the think-mode truncation
 # rate in the pilot.
-status = "confirmed"
+# Departure from the card (audit, 2026-12-19): presence_penalty = 0.0, not 1.5. Training must sample
+# like the control, and slime @ 79aa41a computes its log-probs from the model's logits with the
+# temperature and the kept top-k/top-p token set, never a penalty (megatron_utils/loss.py
+# get_log_probs_and_entropy): with 1.5 the update would treat answers as drawn from a distribution
+# they were not drawn from. src/train_args.py refuses a penalty. The card's reason for 1.5 is
+# repetition: watch n_looping in summary.json in the pilot. New run names: pilot_4b_v2, control_4b_v2.
+status = "confirmed"      # informational only: the record of the user's decision; no code reads it
 temperature = 1.0         # no rescaling of the model's distribution
 top_p = 0.95              # sample only from the smallest token set holding 95% probability
 top_k = 20                # ...and never from outside the 20 most likely tokens
 min_p = 0.0               # off
-presence_penalty = 1.5    # penalise tokens already used (fights repetition loops)
+presence_penalty = 0.0    # off (see above): the trainer cannot account for it
 repetition_penalty = 1.0  # off (1.0 = no change)
 
 [generation]
@@ -200,3 +206,12 @@ lenient_rule = "any_answer_lenient_v1"
 truncated_counts_as_wrong = true
 # Confidence level for accuracy intervals | conventional 95%.
 ci_level = 0.95
+# Loop diagnostics (added 2026-12-09 after the audit; reported beside the metrics, never part of
+# correctness or the reward). repetition_rate of an output = share of its repetition_ngram-token
+# windows that already appeared earlier in the same output (src/score.repetition_rate).
+# repetition_ngram | 20 tokens (~15 words) | long enough that ordinary phrases ("the answer is")
+# rarely repeat by chance, short enough to catch a re-emitted sentence | own choice, change freely.
+repetition_ngram = 20
+# loop_threshold | 0.5 | an output counts as "looping" when at least half of its 20-token windows
+# are repeats, i.e. most of it re-emits earlier text | own choice, change freely.
+loop_threshold = 0.5

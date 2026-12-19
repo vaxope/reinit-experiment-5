@@ -35,8 +35,11 @@ from pathlib import Path
 
 from src import extract
 from src.train_args import DEFAULT_TRAIN_CONFIG, load_train_config
+from src.train_data import load_train_config as load_data_config
 
-N_OPTIONS = 4  # SuperGPQA cut to 4 options (configs/train_data.toml [options])
+# Options per training question: read from the data build's config, so the reward's letter range
+# cannot drift from the data (audit 2026-12-09); train_args checks it equals the control's n_options.
+N_OPTIONS = load_data_config()["options"]["n_options"]
 _CFG = None
 
 
@@ -119,8 +122,10 @@ def reward_one(sample) -> float:
     cfg = config()
     meta = sample.metadata if isinstance(getattr(sample, "metadata", None), dict) else {}
     mode = meta.get("prompt_mode", cfg["data"]["prompt_mode"])
-    truncated = status_name(sample) == "truncated"
     n_tokens = int(getattr(sample, "response_length", 0) or 0)
+    # Also by length, so a cut-off answer is never rewarded as correct if slime's status text for it
+    # is not exactly "truncated" (unverified outside slime; audit 2026-12-09).
+    truncated = status_name(sample) == "truncated" or n_tokens >= cfg["rollout"]["max_response_len"]
     result = score(sample.response or "", sample.label, mode, truncated, cfg, n_tokens)
     write_log(log_record(sample, result, mode))
     # Correctness for the DAPO dynamic-sampling filter (src/dapo_filters.py), on the Sample object

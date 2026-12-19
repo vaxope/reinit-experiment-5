@@ -2,12 +2,12 @@
 
 Two parts:
 
-1. **Control (done for Qwen3.5-2B, next on Qwen3.5-4B):** an untrained Qwen model answering **GPQA Diamond** (198 multiple-choice questions) in three modes, with every input, output token and error logged. This is the baseline every trained model is compared against.
-2. **Training (being set up, not run yet):** train the model in the `reinit` format with **DAPO** on SuperGPQA physics/chemistry/biology questions, using slime with rollout and training on **separate GPUs** (synchronous, 2 rollout + 2 training, no colocation), then evaluate it exactly like the control.
+1. **Control (done for Qwen3.5-2B; the current config is Qwen3.5-4B, run `control_4b_v2`):** an untrained Qwen model answering **GPQA Diamond** (198 multiple-choice questions) in three modes, with every input, output token and error logged. This is the baseline every trained model is compared against.
+2. **Training (pipeline built, no full run recorded here):** train the model in the `reinit` format with **DAPO** on SuperGPQA physics/chemistry/biology questions, using slime with rollout and training on **separate GPUs** (synchronous, 2 rollout + 2 training, no colocation), then evaluate it exactly like the control.
 
 | Mode | Prompt | Assistant turn starts with | Model writes |
 |---|---|---|---|
-| `think` | short task line + question | `<think>\n` | hidden reasoning, `</think>`, then the answer |
+| `think` | task instructions + worked examples + question | `<think>\n` | hidden reasoning, `</think>`, then the answer |
 | `default` | same as `think` | `<think>\n\n</think>\n\n` | the answer directly |
 | `reinit` | system persona + step-by-step analysis instructions + question | `<think>\n\n</think>\n\n<analysis>\n` | analysis, `</analysis>`, then the answer |
 
@@ -28,7 +28,8 @@ Job 3611928, 0.94 SU, 2,376/2,376 generations, 0 errors, `check_run` PASS.
 |---|---|
 | `configs/control.toml` | every control-run parameter, with its source |
 | `src/data.py` | pinned GPQA CSV to `data/gpqa_diamond.jsonl` |
-| `src/prompts.py` | exact model input per mode (all prompt text lives here); option shuffle |
+| `src/prompts.py` | exact model input per mode (GPQA / SuperGPQA prompt text); option shuffle |
+| `src/benchmark_prompts.py` | prompts for AIME, IFEval, LiveCodeBench and AA-LCR (not connected to a loader or scorer yet) |
 | `src/extract.py` | answer extraction: rule `last_answer_field_v3` (strict field or answer line) and the lenient reading |
 | `src/generate.py` | sends prompts to SGLang, logs every generation (runs on DeltaAI) |
 | `src/check_run.py` | pass/fail checks of a finished run |
@@ -38,7 +39,7 @@ Job 3611928, 0.94 SU, 2,376/2,376 generations, 0 errors, `check_run` PASS.
 | `viewer/index.html` | offline dashboard for browsing every generation |
 | `tests/` | `run_all.py` runs the tests; `fake_sglang.py` stands in for SGLang; `fake_run.py` makes a synthetic run |
 
-Training files (data build, slime flags, reward, slime image, DeltaAI training and code-server jobs) are planned and listed in `CLAUDE.md` under *Training components (planned)*. They are ported from `vaxope/Reinitialized-Thinking-Experiment-3` one at a time.
+Training files (data build, slime flags, reward, slime image, DeltaAI training and code-server jobs) are listed in `CLAUDE.md` under *Training components*. They were ported from `vaxope/Reinitialized-Thinking-Experiment-3`.
 
 ## Usage
 
@@ -63,8 +64,8 @@ Control:
 - [ ] Qwen3.5-4B control with the new prompts (worked examples, reworded `reinit`)
 
 Training:
-- [ ] Plan approved: model size, DAPO parts, GPU layout (synchronous, 2 + 2), code-server
-- [ ] Training components ported from Experiment-3 and tested locally
+- [x] Plan approved: model size, DAPO parts, GPU layout (synchronous, 2 + 2), code-server
+- [x] Training components ported from Experiment-3 and tested locally
 - [ ] Code-server job on DeltaAI
 - [ ] Smoke training run (2 DAPO steps, separate rollout and training GPUs)
 - [ ] Training run, then evaluation against the matching control

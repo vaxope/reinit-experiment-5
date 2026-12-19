@@ -68,7 +68,10 @@ if [ -n "$SMOKE_GIT" ] && git cat-file -e "$SMOKE_GIT" 2>/dev/null; then
 else
   echo "[train] WARNING: could not read the smoke run's git commit from $REF_DIR.smoke_pass"
 fi
-mkdir -p "$RUN_DIR/rollouts" "$SAVE_DIR"
+# $SAVE_DIR is NOT created here: it is also slime's --load, and the smoke run (which tests this path)
+# starts with it absent, so the first long run must too; Megatron creates it at the first save
+# (audit 2026-12-09). On a resume it exists and holds the checkpoints to resume from.
+mkdir -p "$RUN_DIR/rollouts"
 nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader
 
 # ---- 1

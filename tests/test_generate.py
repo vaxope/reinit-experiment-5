@@ -233,6 +233,37 @@ def test_pinned_sglang_version_enforced_for_real_runs():
         raise AssertionError("expected refusal")
 
 
+def test_real_run_refused_when_server_does_not_report_its_model():
+    if not _have_transformers():
+        return "SKIP: transformers not installed"
+    with tempfile.TemporaryDirectory() as tmp, FakeServer("--fake-no-model-info") as srv:
+        try:
+            _run(tmp, srv.url, "--run-id", "pilot_modeltest", "--pilot")
+        except SystemExit as e:
+            assert "did not report its model" in str(e)
+            assert not (Path(tmp) / "runs" / "pilot_modeltest").exists()
+            return
+        raise AssertionError("expected refusal")
+
+
+def test_run_timing_pairs_segments_and_never_guesses_gpus():
+    from src import score
+    def ev(kind, minute, job="7", **kw):
+        return {"event": kind, "time": f"2026-01-01T00:{minute:02d}:00+00:00", "slurm_job_id": job, **kw}
+    # one held job: a killed segment, then a finished one (the same job id for both)
+    events = [ev("start", 0, gpus="4"), ev("start", 10, gpus="4"), ev("end", 40, output_tokens=1800)]
+    pairs, stray = score.job_segments(events)
+    assert [end is None for _, end in pairs] == [True, False] and stray == 0
+    assert score.job_segments([ev("start", 0), ev("end", 1, job="8")])[1] == 1
+    with tempfile.TemporaryDirectory() as tmp:
+        meta = Path(tmp) / "run_meta.jsonl"
+        for start, gpus, hours in ((dict(gpus="4"), 4, 2.0), (dict(gpus="", server_args={"dp_size": 2}), 2, 1.0),
+                                   (dict(gpus=""), None, None)):
+            meta.write_text("".join(json.dumps(e) + "\n" for e in (ev("start", 0), ev("start", 10, **start), events[2])))
+            t = score.run_timing(meta)
+            assert (t["segments"], t["unfinished_segments"], t["gpus"], t["gpu_hours"]) == (1, 1, gpus, hours), t
+
+
 def test_attention_backend_pinned_for_real_runs():
     # Pure check, no server: pilot/control runs need both server backends to equal the
     # config; a missing field is refused too; smoke runs only warn.

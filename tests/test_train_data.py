@@ -94,6 +94,17 @@ def test_decontam_drops_planted_overlap_and_only_reviews_short_ones():
     assert "question" not in str(dropped + review)  # ids only, no text
 
 
+def test_decontam_reviews_a_reworded_question_with_gpqa_answer_text():
+    long_answer = "the enzyme binds the substrate before the cofactor arrives"
+    gpqa = [{"qid": "g1", "question": "completely different wording", "correct": long_answer},
+            {"qid": "g2", "question": "another one", "correct": "2"}]                # short: ignored
+    rows = [dict(row("same_answer", q="a reworded stem"), answer=long_answer.upper() + "."),
+            dict(row("short_answer", q="unrelated"), answer="2")]
+    kept, dropped, review = td.decontaminate(rows, gpqa, 13, 8)
+    assert [r["uuid"] for r in kept] == ["same_answer", "short_answer"] and not dropped
+    assert review == [{"uuid": "same_answer", "match": "gpqa_answer_text", "gpqa_qids": ["g1"]}]
+
+
 def test_split_is_stratified_disjoint_and_order_independent():
     recs = [td.cut_options(row(f"{f[0]}{i}", field=f), 4, "s") for f in FIELDS for i in range(10)]
     train, val = td.split(recs, FIELDS, 3, "salt")

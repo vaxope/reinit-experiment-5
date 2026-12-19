@@ -2,8 +2,8 @@
 # scripts/deltaai/submit.sh: the ONE way to submit DeltaAI jobs, control and training (run on a login node).
 #
 # Usage:  scripts/deltaai/submit.sh smoke            [--dry-run]
-#         scripts/deltaai/submit.sh pilot [RUN_ID]   [--dry-run]   (default RUN_ID pilot_4b_v1)
-#         scripts/deltaai/submit.sh full  [RUN_ID]   [--dry-run]   (default RUN_ID control_4b_v1)
+#         scripts/deltaai/submit.sh pilot [RUN_ID]   [--dry-run]   (default RUN_ID pilot_4b_v2)
+#         scripts/deltaai/submit.sh full  [RUN_ID]   [--dry-run]   (default RUN_ID = [job] control_run_id)
 #         scripts/deltaai/submit.sh build-slime      [--dry-run]   (slime training image, build_slime.sbatch)
 #         scripts/deltaai/submit.sh slime-setup      [--dry-run]   (config checks, weights -> Megatron + round
 #                                                                     trip, flag check, 2-step DAPO smoke run; 4 GPUs)
@@ -40,16 +40,21 @@ set -- "${ARGS[@]+"${ARGS[@]}"}"
 KIND="${1:-}"
 
 case "$KIND" in
-  smoke) TIME="${SMOKE_TIME:-00:30:00}"; SCRIPT=scripts/deltaai/smoke_test.sbatch; JOB_ARGS=() ;;
+  # Fallback time limits equal env.example.sh's values, which env.sh normally sets (audit 2026-12-09).
+  smoke) TIME="${SMOKE_TIME:-00:20:00}"; SCRIPT=scripts/deltaai/smoke_test.sbatch; JOB_ARGS=() ;;
   # Default run ids: the 4B control (configs/control.toml since 2026-11-27); control_v1/pilot_v1 are
   # the finished 2B runs, which generate.py would refuse to resume with another config anyway.
   # full: 06:00:00 as env.example.sh (control_v1 took 54 min on 1 GPU; now [server] dp_size GPUs).
-  pilot) TIME="${PILOT_TIME:-02:00:00}"; SCRIPT=scripts/deltaai/run_control.sbatch; JOB_ARGS=(--run-id "${2:-pilot_4b_v1}" --pilot) ;;
-  full)  TIME="${FULL_TIME:-06:00:00}";  SCRIPT=scripts/deltaai/run_control.sbatch; JOB_ARGS=(--run-id "${2:-control_4b_v1}") ;;
+  pilot) TIME="${PILOT_TIME:-01:30:00}"; SCRIPT=scripts/deltaai/run_control.sbatch; JOB_ARGS=(--run-id "${2:-pilot_4b_v2}" --pilot) ;;
+  # default run id = [job] control_run_id, the run training and evaluation compare against (one place)
+  full)  TIME="${FULL_TIME:-06:00:00}";  SCRIPT=scripts/deltaai/run_control.sbatch
+         CTL_DEFAULT="$(sed -n 's/^control_run_id = "\(.*\)".*/\1/p' configs/train_reinit.toml)"
+         if [ -z "$CTL_DEFAULT" ]; then echo "no [job] control_run_id in configs/train_reinit.toml"; exit 1; fi
+         JOB_ARGS=(--run-id "${2:-$CTL_DEFAULT}") ;;
   build-slime) TIME="${BUILD_SLIME_TIME:-03:30:00}"; SCRIPT=scripts/deltaai/build_slime.sbatch; JOB_ARGS=() ;;
   slime-setup) TIME="${SLIME_SETUP_TIME:-03:00:00}"; SCRIPT=scripts/deltaai/slime_setup.sbatch; JOB_ARGS=() ;;
   diag-attn) TIME="${DIAG_ATTN_TIME:-00:20:00}"; SCRIPT=scripts/deltaai/diag_attention.sbatch; JOB_ARGS=() ;;
-  # 24 h (user, 2026-11-27: "what is most reasonable"): 100 steps at an unmeasured step time; the
+  # 24 h (user, 2026-11-27: "what is most reasonable"): [run] num_steps steps at an unmeasured step time; the
   # smoke run's step times give the real estimate. A run that needs longer resumes when resubmitted.
   train) TIME="${TRAIN_TIME:-24:00:00}"; SCRIPT=scripts/deltaai/train_reinit.sbatch; JOB_ARGS=() ;;
   # 30 h = the 24 h of `train` + setup/smoke (~1-2 h) + the in-job control run (~1-2 h) + margin;

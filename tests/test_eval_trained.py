@@ -247,7 +247,8 @@ def _scored(acc_by_mode, tokens=100):
             for s in range(2):
                 ok = (q * 2 + s) < acc * 8
                 out.append({"qid": f"q{q}", "sample_idx": s, "mode": m, "correct": ok, "lenient_correct": ok,
-                            "truncated": False, "n_output_tokens": tokens, "scoring_rule_version": "v3"})
+                            "truncated": False, "n_output_tokens": tokens, "scoring_rule_version": "v3",
+                            **{f: "same" for f in compare_runs.SAME_FIELDS}})
     return out
 
 
@@ -263,6 +264,41 @@ def test_compare_runs_changes_and_refusals():
         assert "different generations" in str(e)
     else:
         raise AssertionError("expected refusal")
+
+
+def test_compare_runs_refuses_other_model_or_prompts_and_skips_failed_lengths():
+    base = _scored({"think": 0.5})
+    for f, v in (("model", "Qwen/Qwen3.5-2B"), ("prompt_hash", "old"), ("input_text", "other prompt")):
+        other = [dict(r, **{f: v}) for r in base]
+        try:
+            compare_runs.compare(base, other, ["think"], 0.95)
+        except ValueError as e:
+            assert repr(f) in str(e)
+        else:
+            raise AssertionError(f"expected refusal on {f}")
+    failed = [dict(r, n_output_tokens=None, correct=False) if i == 0 else r for i, r in enumerate(base)]
+    assert compare_runs.mode_stats(failed, 0.95)["tokens_median"] == 100   # an error is not a 0-token answer
+
+
+def test_compare_runs_refuses_unrecorded_fields_and_shows_a_failed_mode_as_na():
+    base = _scored({"think": 0.5})
+    bare = [{k: v for k, v in r.items() if k != "prompt_hash"} for r in base]
+    for runs, modes in (((bare, bare), ["think"]), ((base, base), ["reinit"])):   # unrecorded field; no records
+        try:
+            compare_runs.compare(*runs, modes, 0.95)
+        except ValueError:
+            continue
+        raise AssertionError(f"expected refusal for modes {modes}")
+    failed = [dict(r, n_output_tokens=None, correct=False, lenient_correct=False) for r in base]
+    res = compare_runs.compare(base, failed, ["think"], 0.95)
+    assert res["think"]["change"]["tokens_median"] is None and "NaN" not in json.dumps(res)
+    assert "n/a" in compare_runs.markdown(res, ("a", "b"))
+
+
+def test_evaluation_job_exits_with_check_runs_status():
+    text = (Path(__file__).resolve().parent.parent / "scripts" / "deltaai" / "eval_trained.sbatch").read_text(encoding="utf-8")
+    assert '|| CHECK_RUN=$?' in text
+    assert text.rstrip().endswith('if [ "$GEN" -eq 0 ]; then exit "$CHECK_RUN"; fi\nexit "$GEN"')
 
 
 def test_percentile_matches_linear_interpolation():

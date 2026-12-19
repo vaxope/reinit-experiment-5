@@ -2,13 +2,13 @@
 #
 # Purpose : the training counterpart of configs/control.toml [container]. slime publishes
 #           x86-only images, so we build our own Apptainer image: slime's own base image
-#           (SGLang v0.5.21, which has an arm64 build) plus ONLY what Qwen3.5-2B GRPO needs,
+#           (SGLang v0.5.21, which has an arm64 build) plus ONLY what Qwen3.5 text training needs,
 #           at the versions slime @ 79aa41a pins in its docker/Dockerfile.
 # Read by : scripts/deltaai/build_slime.sbatch, which passes every value below to
 #           containers/slime_gh200.def as --build-arg. No version lives in the recipe itself.
 #           tests/test_slime_container.py checks the recipe uses every pin and nothing else.
 # Plan    : vault decisions/2026-11-17-slime-container-plan.md (user approved the lean plan,
-#           2026-11-17). Left out (not used by Qwen3.5-2B): DeepEP, DeepGEMM, mamba-ssm,
+#           2026-11-17). Left out (not used by Qwen3.5-2B or -4B): DeepEP, DeepGEMM, mamba-ssm,
 #           causal-conv1d, mooncake, modelopt, tilelang (GLM-5 only), flash-attn-3, apex, int4
 #           kernels, cuda-compat (DeltaAI's driver 595 is new enough).
 # Rule    : changing a pin means a new image file name ([output] sif_name) and a new hash.
@@ -19,7 +19,7 @@
 # pinned v0.5.23 control image (configs/control.toml), so baseline and trained model are
 # evaluated by the same engine.
 image = "lmsysorg/sglang"
-tag = "v0.5.21"
+tag = "v0.5.21"   # informational only (the human-readable name of the digest below); the build uses the digest
 # linux/arm64 manifest digest | Docker Hub API, read 2026-11-17 (14.8 GB) | the recipe pulls by
 # digest, so a re-pushed tag can't change what we build on.
 digest_arm64 = "sha256:1f176b3a1dd1205d2a462ab80ea9fc17769a32e53cb6f3c690efa2dc2c384977"

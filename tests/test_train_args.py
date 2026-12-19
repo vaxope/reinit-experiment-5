@@ -158,12 +158,13 @@ def test_half_copied_or_missing_data_is_refused():
 
 
 def test_previous_experiment_values_are_kept():
-    """User, 2026-11-24: everything except DAPO, the GPU layout and the model as in Experiment-3."""
+    """User, 2026-11-24: everything except DAPO, the GPU layout and the model as in Experiment-3;
+    later user changes are dated below (group size, batch and answer cap: 2026-12-19)."""
     f = build_args(CFG, PATHS)
     expected = {
-        "--n-samples-per-prompt": "8", "--rollout-batch-size": "16", "--global-batch-size": "128",
-        "--rollout-max-response-len": "32768", "--eval-max-response-len": "32768",
-        "--rollout-max-prompt-len": "2304",   # user, 2026-11-27: raised from 2,048 for the few-shot prompts
+        "--n-samples-per-prompt": "32", "--rollout-batch-size": "8", "--global-batch-size": "256",
+        "--rollout-max-response-len": "8192", "--eval-max-response-len": "8192",
+        "--rollout-max-prompt-len": "2560",   # raised from 2,304 for the prompts of 2026-12-19
         "--optimizer": "adam", "--lr": "1e-06", "--lr-decay-style": "constant", "--lr-warmup-iters": "0",
         "--adam-beta1": "0.9", "--adam-beta2": "0.999", "--adam-eps": "1e-08",
         "--weight-decay": "0.01", "--clip-grad": "1.0",
@@ -230,16 +231,16 @@ def test_inconsistent_dapo_settings_are_refused():
     bad = [("algorithm", dict(eps_clip_high=0.1)),                        # upper below lower
            ("algorithm", dict(eps_clip=0.0)),
            ("algorithm", dict(dynamic_sampling_filter="")),
-           ("algorithm", dict(over_sampling_batch_size=8)),               # < 16 questions per step
+           ("algorithm", dict(over_sampling_batch_size=4)),               # < 8 questions per step
            ("algorithm", dict(use_kl_loss=True, kl_loss_coef=0.0)),
            ("algorithm", dict(use_kl_loss=False, kl_loss_coef=0.001)),    # a KL value that would be ignored
            ("algorithm", dict(use_tis=True)), ("algorithm", dict(entropy_coef=0.01)),
            ("algorithm", dict(std_normalization=False)), ("algorithm", dict(advantage_estimator="gspo")),
            ("algorithm", dict(name="grpo")),
-           ("rollout", dict(global_batch_size=256)),                      # not one update per step
+           ("rollout", dict(global_batch_size=512)),                      # not one update per step
            ("eval", dict(max_response_len=16384)),
            ("overlong", dict(mode="filter")), ("overlong", dict(buffer_len=0)),
-           ("overlong", dict(buffer_len=32768)), ("overlong", dict(penalty_factor=0.0)),
+           ("overlong", dict(buffer_len=8192)), ("overlong", dict(penalty_factor=0.0)),
            ("data", dict(prompt_mode="default"))]
     for section, kv in bad:
         assert raises(check_algorithm, changed(section, **kv)), (section, kv)
@@ -317,10 +318,10 @@ def test_optimizer_offload_flags_are_paired_as_megatron_requires():
 
 
 def test_one_full_sequence_must_fit_a_micro_batch():
-    assert raises(check_hardware, changed("hardware", max_tokens_per_gpu=32768))
-    longer = changed("rollout", max_prompt_len=8192)                 # few-shot prompts: prompt cap raised alone
-    assert raises(check_hardware, longer)
-    check_hardware(changed("rollout", max_prompt_len=4096))          # 4,096 + 32,768 = 36,864: still fits
+    assert raises(check_hardware, changed("hardware", max_tokens_per_gpu=8192))
+    room = CFG["hardware"]["max_tokens_per_gpu"] - CFG["rollout"]["max_response_len"]
+    assert raises(check_hardware, changed("rollout", max_prompt_len=room + 1))   # prompt cap raised alone
+    check_hardware(changed("rollout", max_prompt_len=room))                      # exactly fits
 
 
 def test_checkpoints_fit_the_disk_budget():
@@ -508,11 +509,42 @@ def test_resume_folder_start_weights_and_plugins_are_wired():
 
 def test_sampling_reward_or_model_differing_from_control_is_refused():
     for key, new in [("temperature", 0.7), ("top_p", 1.0), ("top_k", 50), ("min_p", 0.05),
-                     ("presence_penalty", 0.0), ("repetition_penalty", 1.1)]:
+                     ("presence_penalty", 1.5), ("repetition_penalty", 1.1)]:
         assert raises(check_against_control, changed("sampling", **{key: new}), CONTROL), key
     assert raises(check_against_control, changed("reward", rule="last_answer_field_v2"), CONTROL)
     assert raises(check_against_control, changed("model", revision="main"), CONTROL)
     assert raises(check_against_control, changed("model", chat_template_sha256="0" * 64), CONTROL)
+
+
+def test_sampling_the_trainer_cannot_reproduce_is_refused_even_if_the_control_agrees():
+    for over in ({"presence_penalty": 1.5}, {"repetition_penalty": 1.1}, {"top_p": 1.0}):   # top_p 1 loses top_k
+        cfg = changed("sampling", **over)
+        try:
+            check_against_control(cfg, dict(CONTROL, sampling=dict(CONTROL["sampling"], **over)))
+        except ValueError as e:
+            assert "trainer" in str(e), e
+        else:
+            raise AssertionError(f"expected refusal for {over}")
+
+
+def test_truncation_rule_and_fixed_hardware_switches_are_checked():
+    assert raises(check_against_control, CFG,
+                  dict(CONTROL, scoring=dict(CONTROL["scoring"], truncated_counts_as_wrong=False)))
+    assert raises(train_args.check_hardware, changed("hardware", actor_num_nodes=2))
+    assert raises(train_args.check_hardware, changed("hardware", use_dynamic_batch_size=False))
+
+
+def test_every_flag_is_read_back_from_slimes_parser():
+    """expected_resolved covers every flag build_args emits, except paths and the architecture switches
+    (their names differ in the parser; the strict pass of check_slime_args proves they are known)."""
+    paths = {"--hf-checkpoint", "--ref-load", "--load", "--save", "--prompt-data", "--eval-prompt-data"}
+    exp = expected_resolved(CFG)
+    names = {v: k for k, v in PARSED_NAME.items()}
+    covered = {"--" + names.get(k, k).replace("_", "-") for k in exp}
+    flags = {f for f in build_args(CFG, PATHS) if f.startswith("--")}
+    known = paths | set(CFG["megatron_model"]["flags"]) | {"--no-gradient-accumulation-fusion"}
+    assert flags - covered - known == set(), flags - covered - known
+    assert exp["bf16"] is True and exp["fp16"] is False
 
 
 def _config_json(text_config: dict) -> Path:
@@ -551,7 +583,9 @@ def test_expected_resolved_values_agree_with_the_flags():
                 assert want is True, (key, want)
                 checked += 1
         elif flag in f:
-            assert value(f, flag) == _flag_value(want), (key, value(f, flag), want)
+            vals = want if isinstance(want, list) else [want]          # --spec takes two values
+            got = f[f.index(flag) + 1:][:len(vals)]
+            assert got == [_flag_value(v) for v in vals], (key, got, want)
             checked += 1
     assert checked >= 50, checked
     assert set(HF_CONFIG_KEYS) - {"norm_epsilon"} <= set(exp)
@@ -568,3 +602,45 @@ def test_submit_preflight_can_read_its_config_keys_with_sed():
     sub = (REPO_ROOT / "scripts" / "deltaai" / "submit.sh").read_text()
     assert 'preflight_slime || { echo "Preflight failed: not submitted."; exit 1; }' in sub
     assert "src.train_args --hf-checkpoint" in sub and "--check" in sub
+
+
+def test_eval_interval_must_equal_save_interval():
+    """pick_checkpoint needs a validation score for every saved checkpoint (audit 2026-12-09)."""
+    bad = changed("eval", interval=CFG["checkpoint"]["save_interval"] + 1)
+    try:
+        check_algorithm(bad)
+    except ValueError as e:
+        assert "save_interval" in str(e)
+    else:
+        raise AssertionError("expected ValueError")
+
+
+def test_evaluation_cap_below_training_cap_is_refused():
+    control = load_config(REPO_ROOT / CFG["run"]["control_config"])
+    train_args.check_against_control(CFG, control)                       # the real configs agree
+    short = copy.deepcopy(control)
+    short["generation"]["max_new_tokens"] = CFG["rollout"]["max_response_len"] - 1
+    try:
+        train_args.check_against_control(CFG, short)
+    except ValueError as e:
+        assert "max_new_tokens" in str(e)
+    else:
+        raise AssertionError("expected ValueError")
+
+
+def test_control_run_must_have_used_todays_prompts():
+    from src import prompts
+    with tempfile.TemporaryDirectory() as d:
+        runs = Path(d)
+        assert "not generated yet" in train_args.check_control_run(CFG, runs)
+        run = runs / CFG["job"]["control_run_id"]
+        run.mkdir()
+        (run / "run_meta.jsonl").write_text(json.dumps({"event": "start", "prompt_hash": prompts.PROMPT_HASH}) + "\n")
+        assert prompts.PROMPT_HASH in train_args.check_control_run(CFG, runs)
+        (run / "run_meta.jsonl").write_text(json.dumps({"event": "start", "prompt_hash": "old"}) + "\n")
+        try:
+            train_args.check_control_run(CFG, runs)
+        except ValueError as e:
+            assert "prompt hash" in str(e)
+        else:
+            raise AssertionError("expected ValueError")

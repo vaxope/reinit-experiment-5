@@ -149,8 +149,11 @@ def decontaminate(rows: list[dict], gpqa: list[dict], n_drop: int, n_review: int
                   ) -> tuple[list[dict], list[dict], list[dict]]:
     """Drop rows that match a GPQA question exactly or share an n_drop-word run with one.
 
-    Rows sharing only an n_review-word run are kept and listed for review. Only ids are
-    recorded, never text (GPQA text must not leave data/). Returns (kept, dropped, review).
+    Rows sharing only an n_review-word run are kept and listed for review. So are rows whose
+    correct answer, at least n_review words long, equals a GPQA correct answer word for word (a
+    reworded question can still carry GPQA's answer; audit 2026-12-09). Review never changes the
+    kept rows. Only ids are recorded, never text (GPQA text must not leave data/).
+    Returns (kept, dropped, review).
     """
     exact = {" ".join(words(g["question"])): g["qid"] for g in gpqa}
     index: dict[int, dict] = {n_drop: {}, n_review: {}}
@@ -158,6 +161,12 @@ def decontaminate(rows: list[dict], gpqa: list[dict], n_drop: int, n_review: int
         for n in index:
             for gram in ngrams(g["question"], n):
                 index[n].setdefault(gram, set()).add(g["qid"])
+
+    answers: dict[str, set] = {}
+    for g in gpqa:
+        a = words(g.get("correct") or "")
+        if len(a) >= n_review:   # short answers ("2", "none of the above") match by chance
+            answers.setdefault(" ".join(a), set()).add(g["qid"])
 
     def hits(r: dict, n: int) -> list[str]:
         return sorted(set().union(*(index[n].get(gr, set()) for gr in ngrams(r["question"], n))))
@@ -173,6 +182,8 @@ def decontaminate(rows: list[dict], gpqa: list[dict], n_drop: int, n_review: int
             kept.append(r)
             if q := hits(r, n_review):
                 review.append({"uuid": r["uuid"], "ngram": n_review, "gpqa_qids": q})
+            if q := sorted(answers.get(" ".join(words(r.get("answer") or "")), ())):
+                review.append({"uuid": r["uuid"], "match": "gpqa_answer_text", "gpqa_qids": q})
     return kept, dropped, review
 
 
@@ -281,8 +292,9 @@ def git_commit() -> str | None:
 def show(out_dir: Path, cfg: dict, n: int) -> None:
     """Print n training prompts exactly as they would be sent in reinit mode (sample 0)."""
     from src import prompts
-    from src.config import load_config
-    salt = load_config()["prompt"]["shuffle_salt"]  # same option-shuffle salt as the control run
+    from src.train_args import load_train_config as load_reinit_config
+    # the salt src/train_prep.py uses for the slime input (not the control run's GPQA salt)
+    salt = load_reinit_config()["data"]["shuffle_salt"]
     path = out_dir / cfg["output"]["train_file"]
     with path.open(encoding="utf-8") as f:
         qs = [json.loads(line) for _, line in zip(range(n), f)]

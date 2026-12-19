@@ -36,10 +36,11 @@ import argparse
 import json
 import re
 import statistics
+import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from src.compare_runs import load_scored
+from src.compare_runs import check_comparable, load_scored
 from src.config import load_config
 
 COMMIT = re.compile(r"(?:the (?:correct |final |best )?answer (?:is|must be|should be|would be)|so the answer is|"
@@ -163,6 +164,7 @@ def mode_view(rs: list[dict]) -> dict:
 
 
 def compare(base: list[dict], trained: list[dict], modes: list[str]) -> dict:
+    check_comparable(base, trained)   # same keys, rule, model, prompts, sampling, options; else refuse
     out = {}
     for m in modes:
         b = [r for r in base if r["mode"] == m]
@@ -172,13 +174,15 @@ def compare(base: list[dict], trained: list[dict], modes: list[str]) -> dict:
         both = sorted(set(bk) & set(tk))
         fixed = [rid(tk[k]) for k in both if not bk[k]["correct"] and tk[k]["correct"]]
         broken = [rid(tk[k]) for k in both if bk[k]["correct"] and not tk[k]["correct"]]
+        # Length statistics: only pairs where both generations exist (an error has no length).
+        sized = [k for k in both if bk[k]["n_output_tokens"] is not None and tk[k]["n_output_tokens"] is not None]
         per_q_b, per_q_t = defaultdict(list), defaultdict(list)
-        for k in both:
-            per_q_b[k[0]].append(bk[k]["n_output_tokens"] or 0)
-            per_q_t[k[0]].append(tk[k]["n_output_tokens"] or 0)
+        for k in sized:
+            per_q_b[k[0]].append(bk[k]["n_output_tokens"])
+            per_q_t[k[0]].append(tk[k]["n_output_tokens"])
         qs = sorted(per_q_b)
         rho = spearman([statistics.median(per_q_b[q]) for q in qs], [statistics.median(per_q_t[q]) for q in qs])
-        deltas = [(tk[k]["n_output_tokens"] or 0) - (bk[k]["n_output_tokens"] or 0) for k in both]
+        deltas = [tk[k]["n_output_tokens"] - bk[k]["n_output_tokens"] for k in sized]
         out[m] = {"baseline": mode_view(b), "trained": mode_view(t),
                   "same_sample": {"n": len(both), "fixed": len(fixed), "broken": len(broken),
                                   "fixed_examples": fixed[:N_EXAMPLES], "broken_examples": broken[:N_EXAMPLES],
@@ -232,7 +236,10 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
     cfg = load_config(a.config) if a.config else load_config()
-    res = compare(load_scored(Path(a.baseline)), load_scored(Path(a.trained)), cfg["prompt"]["modes"])
+    try:
+        res = compare(load_scored(Path(a.baseline)), load_scored(Path(a.trained)), cfg["prompt"]["modes"])
+    except ValueError as e:
+        sys.exit(f"[compare_trajectories] refused: {e}")
     print(json.dumps(res, indent=2) if a.json else markdown(res, (Path(a.baseline).name, Path(a.trained).name)))
 
 

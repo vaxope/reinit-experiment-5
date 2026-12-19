@@ -69,17 +69,30 @@ S python3 -m src.train_args --hf-checkpoint "$HF_SNAPSHOT" --check
 S python3 scripts/deltaai/check_slime_gpu.py
 echo "[setup] model $HF_SNAPSHOT"
 echo "[setup] Megatron copy -> $REF_DIR"
-REUSE=0
+# The marker records a hash of the architecture flags the copy was converted with: a reused copy
+# must match today's [megatron_model] (the folder name only encodes model + revision; audit 2026-12-09).
+mapfile -t MODEL_ARGS < <(S python3 -m src.train_args --hf-checkpoint "$HF_SNAPSHOT" --model-args)
+ARGS_SHA="$(printf '%s\n' "${MODEL_ARGS[@]}" | sha256sum | cut -c1-16)"
+# A marker without that hash (written before 2026-12-09) is not trusted: the conversion is kept, but the
+# round trip (step 3) runs again on it and then writes a marker with the hash.
+CONVERT=1; VERIFY=1
 if [ -f "$REF_DIR.setup_pass" ]; then
-  REUSE=1
-  echo "[setup] $REF_DIR passed the round trip before ($(cat "$REF_DIR.setup_pass")): skipping steps 2-3"
+  MARK_SHA="$(sed -n 's/.*| args \([0-9a-f]*\).*/\1/p' "$REF_DIR.setup_pass")"
+  if [ -z "$MARK_SHA" ]; then
+    CONVERT=0
+    echo "[setup] $REF_DIR.setup_pass predates the architecture-flag hash: keeping the copy, repeating the round trip (step 3)"
+  elif [ "$MARK_SHA" != "$ARGS_SHA" ]; then
+    echo "[setup] $REF_DIR was converted with other architecture flags (args $MARK_SHA, now $ARGS_SHA): delete it and its marker to redo"; exit 1
+  else
+    CONVERT=0; VERIFY=0
+    echo "[setup] $REF_DIR passed the round trip before ($(cat "$REF_DIR.setup_pass")): skipping steps 2-3"
+  fi
 elif [ -e "$REF_DIR" ]; then
   echo "[setup] $REF_DIR already exists without a setup_pass marker; not overwriting (delete it to redo)."; exit 1
 fi
 
-if [ "$REUSE" -eq 0 ]; then
+if [ "$CONVERT" -eq 1 ]; then
 # ---- 2
-mapfile -t MODEL_ARGS < <(S python3 -m src.train_args --hf-checkpoint "$HF_SNAPSHOT" --model-args)
 echo "[setup] architecture flags: ${MODEL_ARGS[*]}"
 T0=$SECONDS
 S env MASTER_ADDR=127.0.0.1 MASTER_PORT="$(free_port)" WORLD_SIZE=1 RANK=0 LOCAL_RANK=0 \
@@ -87,7 +100,9 @@ S env MASTER_ADDR=127.0.0.1 MASTER_PORT="$(free_port)" WORLD_SIZE=1 RANK=0 LOCAL
   python3 /opt/slime/tools/convert_hf_to_torch_dist.py "${MODEL_ARGS[@]}" \
   --hf-checkpoint "$HF_SNAPSHOT" --save "$REF_DIR"
 echo "[setup] conversion done in $((SECONDS - T0)) s: $(du -sh "$REF_DIR" | cut -f1)"
+fi   # step 2
 
+if [ "$VERIFY" -eq 1 ]; then
 # ---- 3
 # The checkpoint folder is the one with torch_dist's .metadata file (the converter saves it as
 # <REF_DIR>/release). Megatron ae76c60e writes no common.pt any more (setup job 3631056).
@@ -106,9 +121,9 @@ rm -rf "$RT_DIR"   # temporary copy made by this job
 if [ "$RT_STATUS" -ne 0 ]; then
   echo "[setup] FAIL: the round trip changed weights; do not train on $REF_DIR"; exit 1
 fi
-echo "job ${SLURM_JOB_ID:-local} | git $(git rev-parse --short HEAD) | $(date -u +%FT%TZ)" > "$REF_DIR.setup_pass"
+echo "job ${SLURM_JOB_ID:-local} | git $(git rev-parse --short HEAD) | $(date -u +%FT%TZ) | args $ARGS_SHA" > "$REF_DIR.setup_pass"
 echo "[setup] Megatron copy verified (marker $REF_DIR.setup_pass)"
-fi   # steps 2-3
+fi   # step 3
 
 # ---- 4
 S python3 -m src.train_args --hf-checkpoint "$HF_SNAPSHOT" --ref-load "$REF_DIR" \

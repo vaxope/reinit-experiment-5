@@ -1,0 +1,14 @@
+{
+  "permissions": {
+    "deny": [
+      "Edit", "Write", "NotebookEdit", "Bash", "PowerShell", "WebFetch", "WebSearch", "Agent",
+      "Read(data/**)", "Read(**/data/**)",
+      "Read(runs/**)", "Read(**/runs/**)",
+      "Read(**/*.jsonl)", "Read(**/*.csv)", "Read(**/*.parquet)",
+      "Read(CLAUDE.local.md)", "Read(**/CLAUDE.local.md)",
+      "Read(INFRASTRUCTURE.md)", "Read(**/INFRASTRUCTURE.md)",
+      "Read(**/env.sh)", "Read(.venv/**)", "Read(.git/**)", "Read(.claude/**)",
+      "Read(~/.deepseek/**)", "Read(~/.claude/**)", "Read(~/.ssh/**)"
+    ]
+  }
+}

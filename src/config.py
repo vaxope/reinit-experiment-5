@@ -30,6 +30,8 @@ REQUIRED = {
     "container": ["image", "image_digest_arm64", "sglang_version", "sif_sha256"],
     "server": ["host", "port", "random_seed", "attention_backend", "mm_attention_backend", "dp_size"],
     "scoring": ["extraction_rule", "lenient_rule", "truncated_counts_as_wrong", "ci_level"],
+    # [scoring] repetition_ngram / loop_threshold (loop diagnostics) are optional on purpose: the
+    # config copies saved in older runs (runs/<run>/control.toml) predate them.
 }
 
 

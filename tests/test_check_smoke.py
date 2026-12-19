@@ -41,7 +41,7 @@ def _log(steps=STEPS, val=N_VAL, versions=True, reward=1.0, dropped=0, groups=No
                 recs.append(_rec(t, "train", v(s), s * 100 + g, reward if j else 0.0, penalty if j == 1 else 0.0, n)); t += 1
         for g in range(wrong_dropped):                         # all-wrong groups, rewards differ by length only
             for j in range(K):
-                recs.append(_rec(t, "train", v(s), s * 100 + 60 + g, 0.0, -0.1 * j)); t += 1
+                recs.append(_rec(t, "train", v(s), s * 100 + 60 + g, 0.0, -j / K)); t += 1
         for g in range(dropped):                               # all-right groups dynamic sampling drops
             for j in range(K):
                 recs.append(_rec(t, "train", v(s), s * 100 + 50 + g, 1.0)); t += 1
@@ -99,8 +99,8 @@ def test_pick_checkpoint_smoke_picks_the_saved_last_step():
 
 def test_dynamic_sampling_extra_groups_pass_and_too_few_signal_groups_fail():
     dyn = _cfg(dynamic_sampling=True)
-    assert _ok(_log(dropped=5, partial=2), dyn)                 # more than 128 answers is expected
-    assert not _ok(_log(groups=GROUPS - 1, dropped=5), dyn)     # only 15 groups with a signal
+    assert _ok(_log(dropped=5, partial=2), dyn)                 # more than one batch is expected
+    assert not _ok(_log(groups=GROUPS - 1, dropped=5), dyn)     # one group with a signal short
     plain = _cfg(dynamic_sampling=False)
     assert _ok(_log(), plain)
     assert not _ok(_log(dropped=1), plain)                      # without it: exactly one batch
@@ -117,7 +117,7 @@ def test_overlong_penalty_in_rewards():
 
 def test_signal_is_correctness_not_reward():
     """All-wrong groups whose rewards differ by the overlong penalty are NOT counted as kept
-    (they are what the correctness filter drops); 15 real groups + such groups must fail."""
+    (they are what the correctness filter drops); one real group short + such groups must fail."""
     c = copy.deepcopy(CFG)
     c["overlong"].update(mode="soft_punish", penalty_factor=1.0)
     c["algorithm"]["dynamic_sampling"] = True

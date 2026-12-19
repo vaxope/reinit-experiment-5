@@ -47,7 +47,7 @@ export FULL_TIME="06:00:00"
 # 2.5 h is too tight: a time-out while the image file is written loses the whole build.
 export BUILD_SLIME_TIME="03:30:00"
 # One-time setup + smoke test (submit.sh slime-setup, 4 GPUs): 4B conversion + round trip, GPU and
-# flag checks, then the 2-step DAPO smoke run with a forced 32,768-token answer per group in step 1,
+# flag checks, then the 2-step DAPO smoke run with a forced 8,192-token answer per group in step 1,
 # two 16-question validations, a ~60 GB save, conversion and the serving test. Unmeasured; 2.5 h was
 # Experiment-3's 2B/1-GPU value. 3 h x 4 GPUs = at most 12 GPU-hours (only time used is charged);
 # a time-out would cost another queue wait. A rerun after the setup step passed skips conversion.

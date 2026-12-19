@@ -14,7 +14,8 @@ Pipeline: data/gpqa_diamond.jsonl -> [prompts] -> (later) src/generate.py -> SGL
           src/data.py uses it to print example prompts (milestone 1);
           check_against_tokenizer is the template-parity check (milestone 3).
 
-Template source: Qwen/Qwen3.5-2B chat_template.jinja @ 15852e8c (read 2026-11-13):
+Template source: Qwen/Qwen3.5-2B chat_template.jinja @ 15852e8c (read 2026-11-13); the 4B's template
+(@ 851bf6e8, the model used now) gives the same text for these inputs (parity 2,376/2,376, 2026-11-28):
     system turn     : '<|im_start|>system\\n' + content|trim + '<|im_end|>\\n'  (only if a
                       system message is given; it must come first)
     user turn       : '<|im_start|>user\\n' + content|trim + '<|im_end|>\\n'
@@ -30,7 +31,10 @@ Modes:
             asks for a step-by-step analysis inside <analysis></analysis>, and the assistant
             turn pre-started with "<analysis>\\n" (the official thinking-off prefix + our tag).
             The model reasons in a fresh, plain-text block instead of Qwen's trained <think>.
-            Prompt text: the user's draft (2026-11-15), with fixes agreed that day.
+            Prompt text: rewritten for GPQA by the user's choice, 2026-12-19.
+
+This file holds the GPQA / SuperGPQA prompts. The prompts of the other benchmarks (AIME, IFEval,
+LiveCodeBench, AA-LCR) are in src/benchmark_prompts.py, so editing them leaves PROMPT_HASH alone.
 """
 from __future__ import annotations
 
@@ -69,40 +73,63 @@ MCQ_FORMAT_INSTRUCTION = (
     'e.g., `"answer": "C"`.'
 )
 
-# Short, domain-spanning examples teach both concise reasoning and the answer format
-# without using GPQA questions. They are shared by Think and Default so those modes retain
-# identical user prompts; only their assistant prefixes differ.
-FEW_SHOT_EXAMPLES = (
-    "Example 1\n"
-    "Question: A 2.0 kg object experiences a net force of 6.0 N. What is its acceleration?\n"
-    "A) 0.33 m/s^2\nB) 3.0 m/s^2\nC) 8.0 m/s^2\nD) 12.0 m/s^2\n"
-    "Example response:\n"
-    "Reasoning: a = F/m = 6.0 N / 2.0 kg = 3.0 m/s^2, so option B.\n"
-    '{{"answer": "B"}}\n\n'
-    "Example 2\n"
-    "Question: An atom has 17 protons and 18 neutrons. What is its atomic number?\n"
-    "A) 17\nB) 18\nC) 35\nD) 1\n"
-    "Example response:\n"
-    "Reasoning: Atomic number equals the number of protons; 17 protons means option A.\n"
-    '{{"answer": "A"}}\n\n'
-    "Example 3\n"
-    "Question: Which molecule carries amino acids to the ribosome during translation?\n"
-    "A) mRNA\nB) rRNA\nC) DNA\nD) tRNA\n"
-    "Example response:\n"
-    "Reasoning: tRNA delivers amino acids to the ribosome during translation, so option D.\n"
-    '{{"answer": "D"}}\n\n'
-)
+# Short synthetic examples (one per domain) teach the answer format without using GPQA
+# questions. The prompt says their short reasoning is not a length limit (user, 2026-12-19).
+# They are shared by Think and Default so those modes retain identical user prompts; only
+# their assistant prefixes differ.
+FEW_SHOT_EXAMPLES = """\
+Example 1
+Question: A block slides from rest down a frictionless ramp of height 5.0 m onto a rough horizontal floor with friction coefficient 0.50. How far does it slide along the floor?
+A) 2.5 m
+B) 5.0 m
+C) 10 m
+D) 20 m
+Example response:
+Reasoning: mgh = μmgd, so d = h/μ = 5.0/0.50 = 10 m, option C.
+{{"answer": "C"}}
+
+Example 2
+Question: A buffer contains 0.10 M HA (pKa 4.76) and 0.20 M A-. What is its pH?
+A) 5.06
+B) 4.46
+C) 4.76
+D) 5.76
+Example response:
+Reasoning: pH = pKa + log([A-]/[HA]) = 4.76 + log 2 = 5.06, option A.
+{{"answer": "A"}}
+
+Example 3
+Question: Genes A and B are unlinked. In the cross AaBb x aabb, what fraction of offspring show the dominant A trait and the recessive b trait?
+A) 1/16
+B) 3/16
+C) 1/2
+D) 1/4
+Example response:
+Reasoning: P(Aa) x P(bb) = 1/2 x 1/2 = 1/4, option D.
+{{"answer": "D"}}
+
+"""
 
 # The user-turn text of Think and Default. These modes share the exact same user prompt;
 # their only experimental difference is the assistant prefix (thinking enabled vs disabled).
 QUESTION_PROMPT = (
-    "Answer the following multiple-choice question.\n\n"
-    "Briefly explain the key calculation or scientific principle in 1-2 lines before "
-    "giving your final answer. Do not respond with only a bare answer letter.\n\n"
-    "Use these examples as a guide to the expected concise reasoning and final-answer format.\n\n"
+    """\
+Answer the following multiple-choice question.
+
+Reason step by step before giving your final answer. Do not respond with only a bare answer letter.
+
+The examples below show the final-answer format. Their reasoning is short because the questions are easy; use as much reasoning as your question needs.
+
+"""
     + FEW_SHOT_EXAMPLES
-    + "Now answer the following question.\n\n"
-    "Question: {question}\n\n{options}\n\n"
+    + """\
+Now answer the following question.
+
+Question: {question}
+
+{options}
+
+"""
     + MCQ_FORMAT_INSTRUCTION
 )
 
@@ -112,63 +139,85 @@ QUESTION_PROMPT = (
 # System turn: the persona only. Qwen3.5 has no default system prompt, so think/default
 # send none; reinit adds this one (the user's choice, 2026-11-15).
 REINIT_SYSTEM_PROMPT = (
-    "You are a PhD-level expert in chemistry, biology, and physics, skilled in solving "
-    "multiple-choice problems."
+    "You are a PhD-level expert in physics, chemistry, and biology. You solve graduate-level "
+    "multiple-choice problems by deriving the answer from first principles before comparing it "
+    "with the options."
 )
 
 # Reinit examples demonstrate the requested three-step analysis, the closing marker, and
 # the same single-line JSON answer format used in Think and Default. They are synthetic
 # examples, not questions drawn from GPQA Diamond.
-REINIT_FEW_SHOT_EXAMPLES = (
-    "Example 1 (physics)\n"
-    "Question: A 2.0 kg object experiences a net force of 6.0 N. What is its acceleration?\n"
-    "A) 0.33 m/s^2\nB) 3.0 m/s^2\nC) 8.0 m/s^2\nD) 12.0 m/s^2\n"
-    "<analysis>\n"
-    "1. Deconstruct: The problem gives the net force and mass and asks for acceleration.\n"
-    "2. Derivation: Newton's second law gives a = F/m = 6.0/2.0 = 3.0 m/s^2, which is option B.\n"
-    "3. Verification: N/kg is equivalent to m/s^2, so the units and calculated value match option B.\n"
-    "</analysis>\n"
-    '{{"answer": "B"}}\n\n'
-    "Example 2 (chemistry)\n"
-    "Question: An atom has 17 protons and 18 neutrons. What is its atomic number?\n"
-    "A) 17\nB) 18\nC) 35\nD) 1\n"
-    "<analysis>\n"
-    "1. Deconstruct: Atomic number is determined by the number of protons; neutrons do not set it.\n"
-    "2. Derivation: The atom has 17 protons, so its atomic number is 17, which is option A.\n"
-    "3. Verification: The mass number would be 17 + 18 = 35, but the question asks for atomic number. Option A is correct.\n"
-    "</analysis>\n"
-    '{{"answer": "A"}}\n\n'
-    "Example 3 (biology)\n"
-    "Question: Which molecule carries amino acids to the ribosome during translation?\n"
-    "A) mRNA\nB) rRNA\nC) DNA\nD) tRNA\n"
-    "<analysis>\n"
-    "1. Deconstruct: The question asks which molecule delivers amino acids to the ribosome during protein synthesis.\n"
-    "2. Derivation: Transfer RNA (tRNA) carries specific amino acids to the ribosome, so option D is correct.\n"
-    "3. Verification: mRNA carries the codon sequence, while tRNA brings amino acids; therefore D matches the described role.\n"
-    "</analysis>\n"
-    '{{"answer": "D"}}\n\n'
-)
+REINIT_FEW_SHOT_EXAMPLES = """\
+Example 1 (physics)
+Question: A block slides from rest down a frictionless ramp of height 5.0 m onto a rough horizontal floor with friction coefficient 0.50. How far does it slide along the floor?
+A) 2.5 m
+B) 5.0 m
+C) 10 m
+D) 20 m
+<analysis>
+1. Deconstruct: Find the stopping distance. Only the floor has friction, so energy conservation applies.
+2. Derivation: mgh = μmgd, so d = h/μ = 5.0/0.50 = 10 m, which is option C.
+3. Verification: Mass and g cancel and the result is a length. Option B would require μ = 1.
+</analysis>
+{{"answer": "C"}}
+
+Example 2 (chemistry)
+Question: A buffer contains 0.10 M HA (pKa 4.76) and 0.20 M A-. What is its pH?
+A) 5.06
+B) 4.46
+C) 4.76
+D) 5.76
+<analysis>
+1. Deconstruct: A weak acid and its conjugate base are both present, so Henderson-Hasselbalch applies.
+2. Derivation: pH = 4.76 + log(0.20/0.10) = 4.76 + 0.30 = 5.06, which is option A.
+3. Verification: There is more base than acid, so pH must exceed pKa. Option B inverts the ratio.
+</analysis>
+{{"answer": "A"}}
+
+Example 3 (biology)
+Question: Genes A and B are unlinked. In the cross AaBb x aabb, what fraction of offspring show the dominant A trait and the recessive b trait?
+A) 1/16
+B) 3/16
+C) 1/2
+D) 1/4
+<analysis>
+1. Deconstruct: This is a test cross with independent assortment. The required genotype is Aabb.
+2. Derivation: P(Aa) = 1/2 and P(bb) = 1/2, so the fraction is 1/4, which is option D.
+3. Verification: A test cross gives four equal classes. Option B comes from AaBb x AaBb, a different cross.
+</analysis>
+{{"answer": "D"}}
+
+"""
 
 # Reinit's assistant prefix already opens <analysis>. The user prompt tells the model to
-# continue that block, close it once, and place the final answer outside it.
+# continue that block, close it once, and place the final answer outside it. It asks for an
+# analysis under 1,000 tokens (user, 2026-12-19): a request to the model, not an enforced cap.
 REINIT_QUESTION_PROMPT = (
-    "Your task is to solve a highly challenging, graduate-level multiple-choice problem in "
-    "chemistry, biology, or physics.\n\n"
-    "Continue writing inside the <analysis> block that has already been opened for you. "
-    "Do not write another opening <analysis> tag.\n"
-    "Complete these three steps in order inside that block:\n"
-    "1. Deconstruct: identify the scientific principles, constraints, specific conditions, "
-    "and core theoretical mechanisms involved.\n"
-    "2. Derivation: work through the problem systematically, showing relevant calculations, "
-    "mechanism deductions, or theoretical reasoning.\n"
-    "3. Verification: check the result, including logic, units, and assumptions.\n\n"
-    "After step 3, generate the closing tag </analysis> exactly once, on its own line. "
-    "Do not leave the analysis block open or start another analysis block. "
-    "Put the final answer only after </analysis>.\n\n"
-    "The examples show the required analysis structure and final-answer format.\n\n"
+    """\
+Your task is to solve a highly challenging, graduate-level multiple-choice problem in physics, chemistry, or biology.
+
+Continue writing inside the <analysis> block that has already been opened for you. Do not write another opening <analysis> tag.
+Complete these three steps in order inside that block:
+1. Deconstruct: state what is asked, the given conditions, and the governing principle. Note any condition that rules out the obvious approach.
+2. Derivation: work to a result with the necessary equations, mechanism, or causal chain, then match it to an option.
+3. Verification: check units, limiting cases, or assumptions, and give the specific reason the closest competing option fails.
+
+Try to keep the entire analysis under 1,000 tokens. Write each step once, do not restate the question, and redo a step only if verification finds a specific error. If you remain uncertain, choose the best-supported option.
+
+After step 3, generate the closing tag </analysis> exactly once, on its own line. Put the final answer only after </analysis>.
+
+The examples show the required analysis structure and final-answer format.
+
+"""
     + REINIT_FEW_SHOT_EXAMPLES
-    + "Now solve the following question.\n\n"
-    "Question: {question}\n\n{options}\n\n"
+    + """\
+Now solve the following question.
+
+Question: {question}
+
+{options}
+
+"""
     + MCQ_FORMAT_INSTRUCTION
 )
 
@@ -245,16 +294,21 @@ def build_messages(question: str, options: list[str], mode: str = "think") -> li
     return msgs + [{"role": "user", "content": user_text(question, options, mode)}]
 
 
+def wrap_turns(mode: str, system: str | None, user: str) -> str:
+    """Chat markers around a system text (or None) and a user text, plus the mode's assistant
+    start. Shared with src/benchmark_prompts.py."""
+    _check_mode(mode)
+    head = f"<|im_start|>system\n{system}<|im_end|>\n" if system else ""
+    return (head + "<|im_start|>user\n" + user + "<|im_end|>\n"
+            "<|im_start|>assistant\n" + ASSISTANT_PREFIX[mode])
+
+
 def build_text(mode: str, question: str, options: list[str]) -> str:
     """The complete raw input string for a mode: [system turn] + user turn + start of
     assistant turn."""
     _check_mode(mode)
     system = system_text(mode)
-    head = f"<|im_start|>system\n{system}<|im_end|>\n" if system else ""
-    return (
-        head + "<|im_start|>user\n" + user_text(question, options, mode) + "<|im_end|>\n"
-        "<|im_start|>assistant\n" + ASSISTANT_PREFIX[mode]
-    )
+    return wrap_turns(mode, system, user_text(question, options, mode))
 
 
 def tokens_through(decode, ids: list[int], marker: str) -> int | None:
@@ -281,8 +335,8 @@ def tokens_through(decode, ids: list[int], marker: str) -> int | None:
 def check_against_tokenizer(tokenizer, mode: str, question: str, options: list[str]) -> dict:
     """Milestone 3 (template parity): compare build_text with the official template.
 
-    `tokenizer` is a transformers tokenizer loaded from Qwen/Qwen3.5-2B at the pinned
-    revision. Returns a report; report["match"] must be True for every mode.
+    `tokenizer` is the transformers tokenizer of the pinned model ([model] in configs/control.toml).
+    Returns a report; report["match"] must be True for every mode.
     """
     # reinit: the official template has no analysis block, so the expected text is the
     # official thinking-off output + our "<analysis>\\n" (official_suffix).

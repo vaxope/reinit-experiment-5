@@ -4,8 +4,9 @@ Purpose : two adjustments, through slime's documented extension points (no slime
 
   1. `generate` (--custom-generate-function-path src.slime_hooks.generate)
      slime sends only temperature, top_p and top_k to SGLang (slime/rollout/sglang_rollout.py,
-     GenerateState.sampling_params). The control run also used min_p 0.0, presence_penalty 1.5
-     and repetition_penalty 1.0. This wrapper adds those three from [sampling], checks the other
+     GenerateState.sampling_params). The control run also sends min_p, presence_penalty and
+     repetition_penalty (all off; src/train_args.py refuses a penalty, which slime's trainer would
+     ignore). This wrapper adds those three from [sampling], checks the other
      three equal [sampling] too, marks the sample as train or eval (for the rollout log), then
      calls slime's own generate. Everything else (token-id prompt, logprobs, abort handling) is
      slime's unchanged code.
@@ -25,7 +26,7 @@ Purpose : two adjustments, through slime's documented extension points (no slime
      with the reason, instead of after the whole first rollout.
 
   2. `TextOnlyDataSource` (--data-source-path src.slime_hooks.TextOnlyDataSource)
-     Qwen3.5-2B ships an image processor. When slime finds one it assumes prompts are chat-message
+     Qwen3.5-4B ships an image processor. When slime finds one it assumes prompts are chat-message
      lists (slime/utils/data.py Dataset: `if processor: assert isinstance(prompt, list)`), but our
      prompts are finished strings from src/prompts.build_text: the reinit prompt ends with
      "<analysis>\\n" after the assistant prefix, which a chat template cannot produce. Our prompts
@@ -46,6 +47,7 @@ import os
 import sys
 from urllib.parse import urlsplit
 
+from src.generate import DECODE_PARAMS
 from src.train_args import DEFAULT_TRAIN_CONFIG, load_train_config
 
 # Sent to SGLang by slime itself (from slime flags built out of [sampling]): checked here.
@@ -80,6 +82,8 @@ def control_sampling_params(params: dict, sampling: dict) -> dict:
         if key in out and out[key] != sampling[key]:
             raise ValueError(f"slime sent {key}={out[key]!r}, but [sampling] {key}={sampling[key]!r}")
         out[key] = sampling[key]
+    # How SGLang decodes the answer text the reward reads: exactly as the control run (src/generate.py).
+    out.update(DECODE_PARAMS)
     return out
 
 
@@ -107,7 +111,7 @@ async def generate(args, sample, sampling_params, evaluation=False):
     meta["_split"] = "eval" if evaluation else "train"   # read by src/reward.py's rollout log
     sample.metadata = meta
     if not _ANNOUNCED:
-        shown = {k: params.get(k) for k in CHECKED_KEYS + ADDED_KEYS + ("max_new_tokens",)}
+        shown = {k: params.get(k) for k in CHECKED_KEYS + ADDED_KEYS + tuple(DECODE_PARAMS) + ("max_new_tokens",)}
         print(f"[slime_hooks] sampling params sent to SGLang: {shown}", flush=True)
         _ANNOUNCED = True
     from slime.rollout.sglang_rollout import generate as slime_generate  # slime's own function

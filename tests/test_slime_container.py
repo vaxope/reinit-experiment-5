@@ -9,6 +9,7 @@ import py_compile
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 from src.config import REPO_ROOT
@@ -136,6 +137,8 @@ def _run_slime_env(pythonpath, ld="/usr/lib/x"):
 
 def test_slime_env_points_cudnn_at_pytorchs_copy():
     """CUDNN_HOME = site-packages/nvidia/cudnn, its lib/ FIRST on LD_LIBRARY_PATH, rest kept."""
+    if sys.platform == "win32":
+        return "SKIP: slime_env.sh is Linux only (the test needs symlinks and ':' paths)"
     import tempfile
     site = tempfile.mkdtemp()
     (Path(site) / "nvidia" / "cudnn" / "lib").mkdir(parents=True)   # namespace packages, like the pip wheel
@@ -147,6 +150,8 @@ def test_slime_env_points_cudnn_at_pytorchs_copy():
 
 
 def test_slime_env_refuses_without_pytorchs_cudnn():
+    if sys.platform == "win32":
+        return "SKIP: slime_env.sh is Linux only (the test needs symlinks and ':' paths)"
     import tempfile
     r = _run_slime_env(tempfile.mkdtemp())
     assert r.returncode != 0 and "nvidia.cudnn" in r.stderr
@@ -182,7 +187,10 @@ def test_setup_marker_is_written_once_the_round_trip_passed():
     s = (REPO_ROOT / "scripts" / "deltaai" / "slime_setup.sbatch").read_text()
     writes = [m.start() for m in re.finditer(r'> "\$REF_DIR\.setup_pass"', s)]
     assert len(writes) == 1
-    assert s.index('"$RT_STATUS" -ne 0') < writes[0] < s.index("fi   # steps 2-3") < s.index("# ---- 4")
+    assert s.index('"$RT_STATUS" -ne 0') < writes[0] < s.index("fi   # step 3") < s.index("# ---- 4")
+    # a marker without the architecture hash keeps the copy but repeats the round trip
+    old = s[s.index('if [ -z "$MARK_SHA" ]'):s.index('elif [ "$MARK_SHA" !=')]
+    assert "CONVERT=0" in old and "VERIFY=0" not in old
 
 
 # ---------------------------------------------------------------- held node + code-server (2026-11-27)

@@ -27,6 +27,10 @@ __pycache__/
 hf_token*
 *token*.txt
 *secret*
+*api_key*
+
+# DeepSeek auditor reports (scripts/audit/audit.ps1); may quote code paths, kept local
+audit_reports/
 
 # Model / training artifacts
 *.pt

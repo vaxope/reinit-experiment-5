@@ -153,6 +153,12 @@ def test_score_adds_the_penalty_and_keeps_both_parts():
     assert short["reward"] == 1.0 and short["overlong_penalty"] == 0.0
 
 
+def test_configured_penalty_starts_at_2048_and_is_full_at_8192():
+    """User, 2026-12-19."""
+    got = [round(reward.overlong_penalty(n, CFG), 2) for n in (1000, 2048, 4096, 8192)]
+    assert got == [0.0, 0.0, -0.33, -1.0]
+
+
 @with_log_dir
 def test_sample_length_reaches_the_penalty_and_the_log(d):
     if CFG["overlong"]["mode"] != "soft_punish":

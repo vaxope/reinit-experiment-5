@@ -68,6 +68,10 @@ from src.data import load_questions
 from src.schema import GENERATION_FIELDS
 
 SAMPLING_KEYS = ("temperature", "top_p", "top_k", "min_p", "presence_penalty", "repetition_penalty")
+# Keep every generated token in SGLang's own text (e.g. </think>) and don't add spaces around
+# special tokens; we still decode the ids ourselves (see run_one). src/slime_hooks.py sends the same
+# to the training rollouts, so the reward reads text decoded like the control run's.
+DECODE_PARAMS = {"skip_special_tokens": False, "spaces_between_special_tokens": False}
 HEALTH_POLL_S = 5          # seconds between /health checks while the server loads
 PROGRESS_EVERY = 10        # print a progress line every N finished generations
 # Run ids that may never use --max-new-tokens/--samples/--limit-questions overrides, so a
@@ -202,10 +206,7 @@ def build_request(q: dict, sample_idx: int, mode: str, tok, cfg: dict, max_new: 
     ids = tok(text, add_special_tokens=False)["input_ids"]  # template text already has its markers
     sampling = {k: cfg["sampling"][k] for k in SAMPLING_KEYS}
     sampling["max_new_tokens"] = max_new
-    # Keep every generated token in SGLang's own text (e.g. </think>) and don't add spaces
-    # around special tokens; we still decode the ids ourselves (see run_one).
-    sampling["skip_special_tokens"] = False
-    sampling["spaces_between_special_tokens"] = False
+    sampling.update(DECODE_PARAMS)
     return {"qid": q["qid"], "sample_idx": sample_idx, "mode": mode, "gold": gold,
             "option_order": order, "seed": prompts.shuffle_seed(salt, q["qid"], sample_idx),
             "input_text": text, "input_token_ids": ids, "sampling_params": sampling}
@@ -432,6 +433,10 @@ def main(argv: list[str] | None = None) -> int:
     if checkpoint:
         if not served or Path(served).resolve() != Path(checkpoint["dir"]):
             sys.exit(f"Server is serving {served!r}, expected the checkpoint {checkpoint['dir']!r}.")
+    elif not served and args.run_id.startswith(PROTECTED_PREFIXES):
+        # a control/pilot run must prove which model it generates with (audit 2026-12-09)
+        sys.exit(f"Server did not report its model (/get_model_info: {facts.get('model_info_error')!r}); "
+                 f"refused for run id {args.run_id!r}.")
     elif served and served.rstrip("/").split("/")[-1] != cfg["model"]["name"].split("/")[-1]:
         sys.exit(f"Server is serving {served!r}, config expects {cfg['model']['name']!r}.")
     check_sglang_version(facts.get("sglang_version"), cfg, args.run_id)

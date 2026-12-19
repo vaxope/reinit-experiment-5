@@ -69,12 +69,12 @@ def slime_params(**over):
 
 def test_the_three_missing_sampling_values_are_added():
     out = hooks.control_sampling_params(slime_params(), SAMPLING)
-    assert out["presence_penalty"] == 1.5 and out["min_p"] == 0.0 and out["repetition_penalty"] == 1.0
+    assert out["presence_penalty"] == 0.0 and out["min_p"] == 0.0 and out["repetition_penalty"] == 1.0
     assert out["max_new_tokens"] == 32768 and out["no_stop_trim"] is True   # slime's own keys kept
 
 
 def test_mismatching_sampling_is_refused():
-    for bad in ({"temperature": 0.6}, {"top_p": 1.0}, {"top_k": -1}, {"presence_penalty": 0.0}):
+    for bad in ({"temperature": 0.6}, {"top_p": 1.0}, {"top_k": -1}, {"presence_penalty": 1.5}):
         try:
             hooks.control_sampling_params(slime_params(**bad), SAMPLING)
         except ValueError:
@@ -95,7 +95,7 @@ def test_generate_sends_control_sampling_and_marks_split():
         importlib.reload(hooks)
         s = SimpleNamespace(metadata={"qid": "syn"})
         asyncio.run(hooks.generate(ARGS, s, slime_params(), evaluation=True))
-        assert calls[0]["presence_penalty"] == 1.5 and s.metadata["_split"] == "eval"
+        assert calls[0]["presence_penalty"] == 0.0 and s.metadata["_split"] == "eval"
         asyncio.run(hooks.generate(ARGS, s, slime_params()))
         assert s.metadata["_split"] == "train"
     finally:

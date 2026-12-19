@@ -7,7 +7,13 @@ from pathlib import Path
 from src import train_report
 from src.train_args import load_train_config
 
-GROUP, BATCH = 8, 128
+GROUP, BATCH = 8, 128   # the synthetic log's own sizes, independent of the training config
+
+
+def _cfg():
+    cfg = load_train_config()
+    cfg["rollout"].update(n_samples_per_prompt=GROUP, rollout_batch_size=BATCH // GROUP, global_batch_size=BATCH)
+    return cfg
 
 
 def _write(recs):
@@ -47,7 +53,7 @@ def _run(versions=True):
 
 
 def test_steps_from_weight_versions_and_group_signal():
-    rep = train_report.report(_write(_run()), load_train_config())
+    rep = train_report.report(_write(_run()), _cfg())
     s1, s2 = rep["train"][1], rep["train"][2]
     assert s1["n"] == BATCH and s1["n_groups"] == 16 and s1["groups_full"] == 16
     assert s1["groups_no_signal"] == 8                      # 4 all-right + 4 all-wrong
@@ -58,13 +64,21 @@ def test_steps_from_weight_versions_and_group_signal():
     assert rep["validation"][0]["step"] == 0 and rep["validation"][0]["accuracy"] == 0.3
 
 
-def test_fallback_without_versions_splits_by_batch():
-    rep = train_report.report(_write(_run(versions=False)), load_train_config())
-    assert sorted(rep["train"]) == [1, 2] and rep["train"][1]["groups_no_signal"] == 8
+def test_records_without_versions_are_refused():
+    # dynamic sampling logs a varying number of answers per step, so time-order blocks would misalign
+    try:
+        train_report.report(_write(_run(versions=False)), _cfg())
+    except ValueError as e:
+        assert "no weight version" in str(e)
+    else:
+        raise AssertionError("expected refusal")
 
 
 def test_markdown_shows_first_last_and_every_nth():
-    rep = train_report.report(_write(_run()), load_train_config())
+    rep = train_report.report(_write(_run()), _cfg())
     md = train_report.markdown(rep, every=5)
+    assert "Accuracy (v3)" in md and "= v3 acc." not in md
+    head, rule = [line for line in md.splitlines() if line.startswith(("| Step", "|---"))][:2]
+    assert head.count("|") == rule.count("|") == next(x for x in md.splitlines() if x.startswith("| 1 |")).count("|")
     assert "| 1 | 128 |" in md and "| 2 | 128 |" in md and "8/16" in md
     assert "| 0 | untrained | 300 | 30.0%" in md

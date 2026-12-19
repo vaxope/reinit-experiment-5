@@ -29,14 +29,14 @@ def _filled(template_part):
 
 
 def test_user_text_layout():
-    # Few-shot prompts (partner, final 2026-11-28, branch few_shot_examples @ 72134dc): task line,
-    # the short-reasoning instruction, the examples, then the question block and the answer
-    # instruction last, as before.
+    # GPQA prompt of 2026-12-19 (user): task line, reason step by step with no length limit, the
+    # examples, then the question block and the answer instruction last, as before.
     u = prompts.user_text(Q, ["w", "x", "y", "z"])
     assert u == ("Answer the following multiple-choice question.\n\n"
-                 "Briefly explain the key calculation or scientific principle in 1-2 lines before "
-                 "giving your final answer. Do not respond with only a bare answer letter.\n\n"
-                 "Use these examples as a guide to the expected concise reasoning and final-answer format.\n\n"
+                 "Reason step by step before giving your final answer. Do not respond with only a bare "
+                 "answer letter.\n\n"
+                 "The examples below show the final-answer format. Their reasoning is short because the "
+                 "questions are easy; use as much reasoning as your question needs.\n\n"
                  + _filled(prompts.FEW_SHOT_EXAMPLES)
                  + "Now answer the following question.\n\n"
                  "Question: Which is largest?\n\nA) w\nB) x\nC) y\nD) z\n\n"
@@ -153,6 +153,8 @@ def test_reinit_user_text_shares_question_block_and_answer_instruction():
     assert "Continue writing inside the <analysis> block that has already been opened for you." in u
     assert "generate the closing tag </analysis> exactly once" in u
     assert "Put the final answer only after </analysis>." in u
+    assert "Try to keep the entire analysis under 1,000 tokens." in u   # user, 2026-12-19; reinit only
+    assert "1,000 tokens" not in prompts.user_text(Q, opts, "default")
     assert _filled(prompts.REINIT_FEW_SHOT_EXAMPLES) + "Now solve the following question.\n\n" + shared in u
     assert "\u201c" not in u and "\u201d" not in u  # no curly quotes anywhere
 

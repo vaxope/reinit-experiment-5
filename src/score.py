@@ -27,7 +27,7 @@ import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from src import extract
+from src import extract, prompts
 from src.config import load_config
 from src.schema import missing_fields
 
@@ -62,29 +62,53 @@ def latest_per_key(records: list[dict]) -> tuple[list[dict], list[dict]]:
     return [r for i, r in enumerate(records) if i in keep], [r for i, r in enumerate(records) if i not in keep]
 
 
+def job_segments(events: list[dict]) -> tuple[list[tuple[dict, dict | None]], int]:
+    """(start, end) pairs in file order, plus the number of end events without a start. A run has one
+    writer at a time, so an end belongs to the latest open start of the same Slurm job; a start
+    followed by another start was killed and gets end None. Also used by src/check_run.py."""
+    pairs, stray = [], 0
+    for e in events:
+        if e.get("event") == "start":
+            pairs.append((e, None))
+        elif e.get("event") == "end":
+            if pairs and pairs[-1][1] is None and pairs[-1][0].get("slurm_job_id") == e.get("slurm_job_id"):
+                pairs[-1] = (pairs[-1][0], e)
+            else:
+                stray += 1
+    return pairs, stray
+
+
+def segment_gpus(start: dict) -> int | None:
+    """GPUs of a segment: the count or the device list generate.py logged, else the server's dp_size
+    (one GPU per model copy), else None (unknown: never guessed)."""
+    g = str(start.get("gpus") or "")
+    if "," in g:
+        return len(g.split(","))
+    if g.isdigit():
+        return int(g) or 1   # "0" is CUDA_VISIBLE_DEVICES naming one device, not a count
+    return (start.get("server_args") or {}).get("dp_size")
+
+
 def run_timing(meta_path: Path) -> dict | None:
     """GPU time from generate.py's run_meta.jsonl: sum of (end - start) over job segments.
     Concurrent requests overlap, so this (not the sum of per-request wall times) is the GPU time."""
     if not meta_path.exists():
         return None
-    starts, segs, toks, gpus, interrupted, stalled = {}, [], 0, 1, 0, 0
-    with meta_path.open() as f:
-        events = [json.loads(l) for l in f if l.strip()]
+    # A hard-killed job can leave a half-written last line: skip unreadable lines, as read_jsonl does.
+    events, _ = read_jsonl(meta_path)
     from datetime import datetime
-    for e in events:
-        if e["event"] == "start":
-            starts[e.get("slurm_job_id")] = datetime.fromisoformat(e["time"])
-            g = str(e.get("gpus") or "1")
-            gpus = len(g.split(",")) if "," in g else (int(g) if g.isdigit() else 1)
-        elif e["event"] == "end" and e.get("slurm_job_id") in starts:
-            segs.append((datetime.fromisoformat(e["time"]) - starts.pop(e.get("slurm_job_id"))).total_seconds())
-            toks += e.get("output_tokens", 0)
-            stalled += bool(e.get("stalled"))
-            interrupted += bool(e.get("interrupted")) and not e.get("stalled")
-    total = sum(segs)
-    return {"segments": len(segs), "interrupted_segments": interrupted, "stalled_segments": stalled,
-            "unfinished_segments": len(starts), "elapsed_s": total,
-            "gpus": gpus, "gpu_hours": total * gpus / 3600,
+    pairs, _ = job_segments(events)
+    done = [(s, e) for s, e in pairs if e is not None]
+    secs = [(datetime.fromisoformat(e["time"]) - datetime.fromisoformat(s["time"])).total_seconds() for s, e in done]
+    gpus = [segment_gpus(s) for s, _ in done]
+    known = None not in gpus
+    total, toks = sum(secs), sum(e.get("output_tokens", 0) for _, e in done)
+    return {"segments": len(done),
+            "interrupted_segments": sum(bool(e.get("interrupted")) and not e.get("stalled") for _, e in done),
+            "stalled_segments": sum(bool(e.get("stalled")) for _, e in done),
+            "unfinished_segments": len(pairs) - len(done), "elapsed_s": total,
+            "gpus": max(gpus) if gpus and known else None,
+            "gpu_hours": sum(t * g for t, g in zip(secs, gpus)) / 3600 if known else None,
             "aggregate_output_tokens_per_s": toks / total if total else None}
 
 
@@ -129,8 +153,27 @@ def score_record(rec: dict, cfg: dict) -> dict:
         "outcome": outcome,
         "truncated": truncated,
         "scoring_rule_version": cfg["scoring"]["extraction_rule"],
+        # Loop diagnostics (never part of correctness). Tags counted in the OUTPUT only: reinit's
+        # prompt already opened <analysis>, so any "<analysis>" here starts a second block.
+        "n_analysis_open_tags": (rec.get("output_text") or "").count(prompts.ANALYSIS_OPEN),
+        "n_analysis_close_tags": (rec.get("output_text") or "").count(prompts.ANALYSIS_CLOSE),
+        "repetition_rate": repetition_rate(rec.get("output_token_ids"), cfg["scoring"].get("repetition_ngram")),
     })
     return out
+
+
+def repetition_rate(ids: list[int] | None, n: int | None) -> float | None:
+    """Share of the output's n-token windows that already occurred earlier in the same output.
+    0 = no repeated n-gram; near 1 = the output keeps re-emitting the same text (a loop).
+    None for a missing output, one shorter than n, or no n configured. Pure."""
+    if not n or not ids or len(ids) < n:
+        return None
+    seen, repeats = set(), 0
+    for i in range(len(ids) - n + 1):
+        g = tuple(ids[i:i + n])
+        repeats += g in seen
+        seen.add(g)
+    return repeats / (len(ids) - n + 1)
 
 
 # ---------------------------------------------------------------- statistics helpers
@@ -185,7 +228,7 @@ def mcnemar_exact(b: int, c: int) -> float:
 
 
 # ---------------------------------------------------------------- summary
-def summarize_mode(recs: list[dict], level: float) -> dict:
+def summarize_mode(recs: list[dict], level: float, loop_threshold: float | None = None) -> dict:
     n = len(recs)
     n_correct = sum(r["correct"] for r in recs)
     by_q = defaultdict(list)
@@ -227,10 +270,11 @@ def summarize_mode(recs: list[dict], level: float) -> dict:
                                    for r in recs),
         "outcomes": dict(Counter(r["outcome"] for r in recs)),
         "extraction_rules": dict(Counter(r["extraction_rule"] for r in recs)),
-        # Format failures: answered, but not in the requested "answer": "X" form.
-        # Strict rule v2 for comparison: correct only if the strict "answer": "X" field was used
-        # (same truncation rule). Shows how much of the accuracy depends on the wider v3 fields.
-        "n_correct_strict_v2": sum(r["outcome"] == "correct"
+        # Strict rule v2 for comparison: correct if the last strict "answer": "X" field is the gold
+        # letter, whatever v3 decided (same truncation and error rule). Shows how much of the
+        # accuracy depends on the wider v3 fields. (Before 2026-12-09 this also required v3 to be
+        # correct, which made it a lower bound; audit finding.)
+        "n_correct_strict_v2": sum(r["outcome"] not in ("error", "truncated")
                                    and r["extraction_detail"].get("strict_letter") == r.get("gold") for r in recs),
         "n_near_miss_only": sum(r["extraction_rule"] == "no_answer_field"
                                 and r["extraction_detail"].get("n_near_misses", 0) > 0 for r in recs),
@@ -245,6 +289,12 @@ def summarize_mode(recs: list[dict], level: float) -> dict:
         "tokens_think": describe(think_tok),
         "tokens_analysis": describe(analysis_tok),
         "tokens_visible": describe(visible_tok),
+        # Loop diagnostics: a second <analysis> block, more than one </analysis>, repeated text.
+        "n_reopened_analysis": sum((r.get("n_analysis_open_tags") or 0) > 0 for r in recs),
+        "n_multiple_analysis_close": sum((r.get("n_analysis_close_tags") or 0) > 1 for r in recs),
+        "repetition_rate": describe([r.get("repetition_rate") for r in recs]),
+        "n_looping": (None if loop_threshold is None
+                      else sum((r.get("repetition_rate") or 0) >= loop_threshold for r in recs)),
         "tokens_input": describe([r.get("n_input_tokens") for r in recs]),
         "tokens_output_when_correct": describe([r.get("n_output_tokens") for r in recs if r["correct"]]),
         "tokens_output_when_not_correct": describe([r.get("n_output_tokens") for r in recs if not r["correct"]]),
@@ -300,8 +350,11 @@ def summarize(scored: list[dict], corrupt: list[dict], cfg: dict, source: str,
         "unknown_modes": unknown_modes,
         "scoring": {"rule": cfg["scoring"]["extraction_rule"], "lenient_rule": cfg["scoring"]["lenient_rule"],
                     "truncated_counts_as_wrong": cfg["scoring"]["truncated_counts_as_wrong"],
+                    "repetition_ngram": cfg["scoring"].get("repetition_ngram"),
+                    "loop_threshold": cfg["scoring"].get("loop_threshold"),
                     "config_sha256": cfg["_meta"]["sha256"]},
-        "per_mode": {m: summarize_mode([r for r in scored if r["mode"] == m], level) for m in modes},
+        "per_mode": {m: summarize_mode([r for r in scored if r["mode"] == m], level, cfg["scoring"].get("loop_threshold"))
+                     for m in modes},
         "paired": paired_all(scored, modes),
     }
 
@@ -341,6 +394,9 @@ def to_markdown(s: dict) -> str:
         row("think tokens mean / median", lambda d: " / ".join(fmt(d["tokens_think"].get(k), 0) for k in ("mean", "median"))),
         row("analysis tokens mean / median", lambda d: " / ".join(fmt(d.get("tokens_analysis", {}).get(k), 0) for k in ("mean", "median"))),
         row("visible tokens mean / median", lambda d: " / ".join(fmt(d["tokens_visible"].get(k), 0) for k in ("mean", "median"))),
+        row("outputs opening another <analysis> / closing it more than once", lambda d: f"{d.get('n_reopened_analysis', '–')} / {d.get('n_multiple_analysis_close', '–')}"),
+        row(f"repetition rate median / p95 ({s['scoring'].get('repetition_ngram', '–')}-token n-grams)", lambda d: " / ".join(fmt(d.get("repetition_rate", {}).get(k), 3) for k in ("median", "p95"))),
+        row(f"looping outputs (repetition rate >= {s['scoring'].get('loop_threshold', '–')})", lambda d: str(d.get("n_looping", "–"))),
         row("output tokens total", lambda d: fmt(d["tokens_output"].get("total"), 0)),
         row("output tokens mean: correct vs not", lambda d: f"{fmt(d['tokens_output_when_correct'].get('mean'), 0)} vs {fmt(d['tokens_output_when_not_correct'].get('mean'), 0)}"),
         row("input tokens mean", lambda d: fmt(d["tokens_input"].get("mean"), 0)),
@@ -360,8 +416,9 @@ def to_markdown(s: dict) -> str:
     if s["unknown_modes"]: problems.append(f"records with unknown modes: {s['unknown_modes']}")
     t = s.get("run_timing")
     if t:
-        lines += ["", f"**Run time:** {t['elapsed_s'] / 3600:.2f} h over {t['segments']} job segment(s) on {t['gpus']} GPU(s) = "
-                  f"**{t['gpu_hours']:.2f} GPU-hours**; aggregate {fmt(t['aggregate_output_tokens_per_s'], 0)} output tokens/s"
+        lines += ["", f"**Run time:** {t['elapsed_s'] / 3600:.2f} h over {t['segments']} job segment(s) on {t['gpus'] or 'an unknown number of'} GPU(s) = "
+                  + (f"**{t['gpu_hours']:.2f} GPU-hours**" if t["gpu_hours"] is not None else "GPU-hours unknown")
+                  + f"; aggregate {fmt(t['aggregate_output_tokens_per_s'], 0)} output tokens/s"
                   + (f"; {t['interrupted_segments']} segment(s) stopped by SIGTERM (time limit) and resumed" if t.get("interrupted_segments") else "")
                   + (f"; {t['stalled_segments']} segment(s) stopped by the stall guard" if t.get("stalled_segments") else "")
                   + (f"; {t['unfinished_segments']} segment(s) without an end event (hard-killed job, time not counted)" if t["unfinished_segments"] else "")]

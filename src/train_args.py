@@ -4,6 +4,7 @@ Purpose : the ONLY place where training parameters become slime flags, so the fl
           sees always equal the parameter sheet. Before producing anything it checks:
             1. model, chat template, sampling, answer rule and SGLang kernels equal those of the
                control run the training is compared with ([run] control_config);
+               Both penalties must be off, because slime's trainer ignores them;
             2. the DAPO settings ([algorithm], [overlong]) are consistent: clip-higher upper >= lower,
                dynamic sampling has a filter and over-samples at least one batch, KL coefficient
                only when KL is on, one optimizer update per step;
@@ -108,14 +109,14 @@ REQUIRED = {
                   "adam_beta2", "adam_eps", "weight_decay", "clip_grad"],
     "eval": ["interval", "n_samples_per_prompt", "max_response_len", "name"],
     "checkpoint": ["save_interval", "est_save_gb", "disk_budget_gb"],
-    "hardware": ["rollout_mode", "actor_num_gpus", "rollout_num_gpus", "rollout_num_gpus_per_engine",
+    "hardware": ["rollout_mode", "actor_num_nodes", "actor_num_gpus", "rollout_num_gpus", "rollout_num_gpus_per_engine",
                  "gpus_per_node", "tensor_model_parallel_size", "pipeline_model_parallel_size",
                  "context_parallel_size", "sequence_parallel", "use_distributed_optimizer",
                  "optimizer_cpu_offload", "use_precision_aware_optimizer", "optimizer_offload_fraction",
                  "main_params_dtype", "main_grads_dtype", "exp_avg_dtype", "exp_avg_sq_dtype",
                  "update_weight_transport", "sglang_mem_fraction_static",
                  "sglang_attention_backend", "sglang_mm_attention_backend",
-                 "max_tokens_per_gpu", "log_probs_chunk_size", "recompute_granularity",
+                 "max_tokens_per_gpu", "use_dynamic_batch_size", "log_probs_chunk_size", "recompute_granularity",
                  "recompute_method", "recompute_num_layers", "gpu_memory_gb", "usable_fraction",
                  "params_total_billion", "params_replicated_billion", "activation_reserve_gb"],
 }
@@ -144,12 +145,38 @@ def load_control_for(cfg: dict, override: str | Path | None = None) -> dict:
 
 
 # ---------------------------------------------------------------- checks
+def train_n_options() -> int:
+    """Options per training question (configs/train_data.toml [options]); src/reward.py reads the same."""
+    from src.train_data import load_train_config as load_data_config
+    return load_data_config()["options"]["n_options"]
+
+
+def check_trainable_sampling(s: dict) -> None:
+    """Refuse sampling that slime's trainer cannot reproduce when it computes log-probs.
+
+    Read from slime @ 79aa41a on 2026-12-19: megatron_utils/loss.py get_log_probs_and_entropy divides
+    the logits by the rollout temperature and masks them to the token set SGLang kept, nothing else.
+    SGLang returns that set (top-k and top-p together) only when top_p < 1 (sglang_rollout.py)."""
+    for key, off in (("presence_penalty", 0.0), ("repetition_penalty", 1.0)):
+        if s[key] != off:
+            raise ValueError(f"[sampling] {key} = {s[key]!r} must be {off}: slime's trainer computes log-probs "
+                             "without it, so the update would assume a distribution the answers were not drawn from")
+    if s["top_k"] > 0 and s["top_p"] >= 1:
+        raise ValueError("[sampling] top_k needs top_p < 1: otherwise SGLang does not return the kept tokens and "
+                         "slime's trainer ignores top_k")
+
+
 def check_against_control(cfg: dict, control: dict) -> None:
     """Training must sample, score and start from exactly what its baseline used."""
     for key in REQUIRED["sampling"]:
         if cfg["sampling"][key] != control["sampling"][key]:
             raise ValueError(f"[sampling] {key} = {cfg['sampling'][key]!r} differs from the control "
                              f"run's {control['sampling'][key]!r}")
+    check_trainable_sampling(cfg["sampling"])
+    # src/reward.py always gives a cut-off answer the incorrect reward; scoring must agree
+    if control["scoring"]["truncated_counts_as_wrong"] is not True:
+        raise ValueError("control [scoring] truncated_counts_as_wrong must be true: the training reward "
+                         "(src/reward.py) counts a truncated answer as wrong")
     if cfg["reward"]["rule"] != control["scoring"]["extraction_rule"]:
         raise ValueError(f"[reward] rule {cfg['reward']['rule']!r} != control extraction_rule "
                          f"{control['scoring']['extraction_rule']!r}")
@@ -168,6 +195,15 @@ def check_against_control(cfg: dict, control: dict) -> None:
         if cfg["hardware"]["sglang_" + key] != control["server"][key]:
             raise ValueError(f"[hardware] sglang_{key} = {cfg['hardware']['sglang_' + key]!r} differs from "
                              f"the control config's [server] {key} = {control['server'][key]!r}")
+    # The answer cap differs on purpose (training 8,192, GPQA evaluation 81,920), but only in this
+    # direction: the evaluation must never cut an answer the training allowed (audit 2026-12-09).
+    if control["generation"]["max_new_tokens"] < cfg["rollout"]["max_response_len"]:
+        raise ValueError(f"control [generation] max_new_tokens {control['generation']['max_new_tokens']} < "
+                         f"[rollout] max_response_len {cfg['rollout']['max_response_len']}")
+    # Training questions, the reward's letter range and the control scoring must agree on the options.
+    if control["prompt"]["n_options"] != train_n_options():
+        raise ValueError(f"control [prompt] n_options {control['prompt']['n_options']} != "
+                         f"configs/train_data.toml [options] n_options {train_n_options()}")
 
 
 def check_algorithm(cfg: dict) -> None:
@@ -205,6 +241,11 @@ def check_algorithm(cfg: dict) -> None:
                          "(exactly one optimizer update per step)")
     if cfg["eval"]["max_response_len"] != r["max_response_len"]:
         raise ValueError("validation must use the training response limit")
+    # src/pick_checkpoint.py picks among saved checkpoints by their validation score, and refuses
+    # after training if the two differ: refuse here, before any GPU time (audit 2026-12-09).
+    if cfg["eval"]["interval"] != cfg["checkpoint"]["save_interval"]:
+        raise ValueError(f"[eval] interval {cfg['eval']['interval']} must equal [checkpoint] save_interval "
+                         f"{cfg['checkpoint']['save_interval']} (every saved checkpoint needs a validation score)")
     if ov["mode"] not in OVERLONG_MODES:
         raise ValueError(f"[overlong] mode must be one of {OVERLONG_MODES}")
     if ov["mode"] == "soft_punish":
@@ -249,6 +290,10 @@ def check_hardware(cfg: dict) -> None:
         raise ValueError(f"[hardware] rollout_mode {hw['rollout_mode']!r} not supported (only {ROLLOUT_MODES}): "
                          "slime's fully-async rollout has no evaluation mode at 79aa41a, so checkpoints "
                          "could not be chosen on validation (decision 2026-11-22)")
+    if hw["actor_num_nodes"] != 1:
+        raise ValueError("[hardware] actor_num_nodes must be 1 (one node holds training and generation)")
+    if hw["use_dynamic_batch_size"] is not True:
+        raise ValueError("[hardware] use_dynamic_batch_size must be true (slime ignores max_tokens_per_gpu otherwise)")
     if hw["actor_num_gpus"] < 1 or hw["rollout_num_gpus"] < 1:
         raise ValueError("[hardware] training and generation each need at least one GPU of their own")
     if hw["actor_num_gpus"] + hw["rollout_num_gpus"] != hw["gpus_per_node"]:
@@ -325,6 +370,24 @@ def check_all(cfg: dict, control: dict) -> None:
     check_hardware(cfg)
 
 
+def check_control_run(cfg: dict, runs_dir: Path) -> str:
+    """The control run training is compared with ([job] control_run_id) must have used today's
+    prompts: check_data ties the training data to src/prompts.py, this ties src/prompts.py to that
+    run (audit 2026-12-09). A run not generated yet is reported, not refused (it runs later)."""
+    meta = runs_dir / cfg["job"]["control_run_id"] / "run_meta.jsonl"
+    if not meta.exists():
+        return f"control run {cfg['job']['control_run_id']} not generated yet (prompt link checked when it is)"
+    from src import prompts
+    from src.score import read_jsonl
+    events, _ = read_jsonl(meta)
+    hashes = {e.get("prompt_hash") for e in events if e.get("event") == "start"}
+    if hashes != {prompts.PROMPT_HASH}:
+        raise ValueError(f"control run {cfg['job']['control_run_id']} was generated with prompt hash(es) "
+                         f"{sorted(map(str, hashes))}, src/prompts.py is now {prompts.PROMPT_HASH}: the trained "
+                         "model would be compared with a baseline that saw other prompts")
+    return f"control run {cfg['job']['control_run_id']} used prompt hash {prompts.PROMPT_HASH}"
+
+
 def check_data(cfg: dict, out_dir: Path) -> None:
     """The slime input files must be built from the CURRENT prompts and settings (review 2026-11-24).
 
@@ -399,7 +462,7 @@ def build_args(cfg: dict, paths: dict) -> list[str]:
 
     # -- hardware: 1 node; training (Megatron) and generation (SGLang) on SEPARATE GPUs. No
     #    --colocate, so slime keeps both resident (no offload) and pushes weights over NCCL.
-    a += ["--actor-num-nodes", "1"]
+    opt("--actor-num-nodes", hw["actor_num_nodes"])
     opt("--actor-num-gpus-per-node", hw["actor_num_gpus"])
     opt("--rollout-num-gpus", hw["rollout_num_gpus"])
     opt("--rollout-num-gpus-per-engine", hw["rollout_num_gpus_per_engine"])
@@ -496,7 +559,8 @@ def build_args(cfg: dict, paths: dict) -> list[str]:
     if hw["optimizer_cpu_offload"]:
         a.append("--optimizer-cpu-offload")
         opt("--optimizer-offload-fraction", hw["optimizer_offload_fraction"])
-    a.append("--use-dynamic-batch-size")
+    if hw["use_dynamic_batch_size"]:
+        a.append("--use-dynamic-batch-size")
     opt("--max-tokens-per-gpu", hw["max_tokens_per_gpu"])
     opt("--log-probs-chunk-size", hw["log_probs_chunk_size"])
     opt("--recompute-granularity", hw["recompute_granularity"])
@@ -540,7 +604,7 @@ def expected_resolved(cfg: dict) -> dict:
     flag it does not know is dropped silently, and its validation fills in values of its own.
     Every value comes from the config; nothing new is decided here.
     """
-    m, ro, al, o = cfg["megatron_model"], cfg["rollout"], cfg["algorithm"], cfg["optimizer"]
+    m, ro, al, o, d = cfg["megatron_model"], cfg["rollout"], cfg["algorithm"], cfg["optimizer"], cfg["data"]
     ev, hw, nu, s = cfg["eval"], cfg["hardware"], cfg["numerics"], cfg["sampling"]
     exp = {
         # DAPO
@@ -558,7 +622,7 @@ def expected_resolved(cfg: dict) -> dict:
         "entropy_coef": al["entropy_coef"], "use_tis": al["use_tis"],
         # GPU layout: separate GPUs, nothing offloaded (slime resolves offload_* to False)
         "colocate": False, "offload_train": False, "offload_rollout": False,
-        "actor_num_nodes": 1, "actor_num_gpus_per_node": hw["actor_num_gpus"],
+        "actor_num_nodes": hw["actor_num_nodes"], "actor_num_gpus_per_node": hw["actor_num_gpus"],
         "rollout_num_gpus": hw["rollout_num_gpus"], "rollout_num_gpus_per_engine": hw["rollout_num_gpus_per_engine"],
         "num_gpus_per_node": hw["gpus_per_node"],
         "tensor_model_parallel_size": hw["tensor_model_parallel_size"],
@@ -582,7 +646,25 @@ def expected_resolved(cfg: dict) -> dict:
         "save_interval": cfg["checkpoint"]["save_interval"], "eval_interval": ev["interval"],
         # sampling slime itself sends (the hook adds min_p and the penalties)
         "rollout_temperature": s["temperature"], "rollout_top_p": s["top_p"], "rollout_top_k": s["top_k"],
+        # validation: the same sampling, its own answer count and data keys
+        "eval_temperature": s["temperature"], "eval_top_p": s["top_p"], "eval_top_k": s["top_k"],
+        "n_samples_per_eval_prompt": ev["n_samples_per_prompt"], "eval_max_prompt_len": ro["max_prompt_len"],
+        "eval_input_key": d["input_key"], "eval_label_key": d["label_key"],
+        # data keys and our plug-ins
+        "input_key": d["input_key"], "label_key": d["label_key"], "metadata_key": d["metadata_key"],
+        "data_source_path": DATA_SOURCE, "custom_generate_function_path": GENERATE_HOOK,
+        "custom_rm_path": REWARD_HOOK, "apply_chat_template": False,
+        # the trainer recomputes the "old" log-probs itself (not SGLang's), without score centering
+        "use_rollout_logprobs": False, "use_score_centering": False,
+        # precision: no flag is passed; slime sets bf16 = not fp16 (megatron_utils/arguments.py)
+        "bf16": True, "fp16": False,
+        # model-building values that are not architecture numbers
+        "spec": m["spec"], "normalization": m["normalization"],
+        "position_embedding_type": m["position_embedding_type"],
         # memory
+        "use_dynamic_batch_size": hw["use_dynamic_batch_size"],
+        "recompute_granularity": hw["recompute_granularity"], "recompute_method": hw["recompute_method"],
+        "recompute_num_layers": hw["recompute_num_layers"],
         "max_tokens_per_gpu": hw["max_tokens_per_gpu"], "log_probs_chunk_size": hw["log_probs_chunk_size"],
         "sglang_mem_fraction_static": hw["sglang_mem_fraction_static"],
         "sglang_attention_backend": hw["sglang_attention_backend"],
@@ -640,6 +722,7 @@ def main(argv: list[str] | None = None) -> None:
     check_all(cfg, control)
     check_hf_config(cfg, Path(args.hf_checkpoint) / "config.json")
     check_data(cfg, REPO_ROOT / cfg["data"]["output_dir"])
+    print(f"[train_args] {check_control_run(cfg, REPO_ROOT / 'runs')}", file=sys.stderr)
     mem = memory_estimate_gb(cfg)
     print(f"[train_args] memory estimate per training GPU: {mem['total']:.0f} GB of {mem['limit']:.0f} "
           f"(model state {mem['model_state']:.0f}, logits {mem['logits']:.0f}, activations {mem['activations']:.0f}); "
