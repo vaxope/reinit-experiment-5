@@ -110,7 +110,7 @@ def test_scripts_parse():
     for name in ("build_slime.sbatch", "submit.sh", "slime_common.sh", "slime_setup.sbatch",
                  "train_inside.sh", "common.sh", "serve_and_generate.sh", "smoke_train.sh", "slime_env.sh",
                  "diag_attention.sbatch", "train_reinit.sbatch", "setup_and_train.sbatch", "eval_trained.sbatch",
-                 "run_control.sbatch", "smoke_test.sbatch", "hold_node.sbatch", "in_alloc.sh",
+                 "run_control.sbatch", "score_run.sh", "setup_benchmarks.sh", "smoke_test.sbatch", "hold_node.sbatch", "in_alloc.sh",
                  "install_code_server.sh"):
         r = subprocess.run([bash, "-n", str(REPO_ROOT / "scripts" / "deltaai" / name)], capture_output=True, text=True)
         assert r.returncode == 0, (name, r.stderr)

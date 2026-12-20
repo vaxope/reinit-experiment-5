@@ -1,0 +1,86 @@
+# configs/benchmarks.toml: the benchmarks beside GPQA Diamond (AIME, IFEval, LiveCodeBench, AA-LCR).
+#
+# Purpose : where each benchmark's questions come from (pinned revision + SHA-256), how many are
+#           asked, and the settings of its scorer.
+# Used by : src/benchmarks.py (data, prompts), src/generate.py --benchmark, src/benchmark_score.py,
+#           src/lcb_exec.py, src/judge_lcr.py. Added 2026-12-19 (user).
+# NOT here: model, sampling, token cap, server: those are configs/control.toml for every benchmark,
+#           so all of them are measured under the same settings.
+# Rule    : evaluation only. None of these questions may be used for training.
+
+[general]
+# Folder of the prepared question files (gitignored) | <data_dir>/<benchmark>.jsonl.
+data_dir = "data/benchmarks"
+# Packages of the official IFEval checker, installed into a folder of their own so the pinned
+# container stays untouched (python3 -m src.benchmarks --install-deps) | versions: current 2026-12-19.
+deps_dir = "data/benchmarks/deps"
+deps = ["nltk==3.10.4", "langdetect==1.0.9", "six==1.17.0", "regex==2026.12.19", "click==8.5.1",
+        "joblib==1.6.0", "tqdm==4.70.2", "defusedxml==0.7.1"]
+# nltk's English sentence splitter (plain-text "punkt_tab" data), pinned by its SHA-256.
+punkt_url = "https://raw.githubusercontent.com/nltk/nltk_data/gh-pages/packages/tokenizers/punkt_tab.zip"
+punkt_sha256 = "e57f64187974277726a3417ca6f181ec5403676c717672eef6a748a7b20e0106"
+# Order of the questions = sha256("<salt>|<id>") | a fixed pseudo-random order, so the pilot's first
+# N questions are a fair sample (the source files are sorted by date, topic or difficulty).
+order_salt = "benchmarks-v1"
+# Questions per benchmark in the pilot | 20, as GPQA ([generation] pilot_n_questions).
+pilot_n_questions = 20
+
+[aime]
+# AIME 2025 I + II, 30 problems, answers 0-999 | opencompass/AIME2025 (JSON lines, same 30 problems
+# as MathArena/aime_2025). One gold is written "336^\circ"; src/benchmarks.py keeps the integer.
+repo = "opencompass/AIME2025"
+revision = "a6ad95f611d72cf628a80b58bd0432ef6638f958"
+files = ["aime2025-I.jsonl", "aime2025-II.jsonl"]
+sha256 = ["b91b3c96f05d9635d2a0692b124ebe023c1ff59cb19c074275e6c4b349d0659e",
+          "16a2dcfbbf9db1b11f8a69a3ba5e4cac73e3641b19a37e2307e9c12240bbed5e"]
+n_questions = 30
+# Answers per question in a full run | 4: only 30 problems, so one answer each is too noisy.
+samples_per_question = 4
+
+[ifeval]
+# IFEval (Zhou et al. 2023), 541 prompts with 1-3 machine-checkable instructions each.
+repo = "google/IFEval"
+revision = "966cd89545d6b6acfd7638bc708b98261ca58e84"
+files = ["ifeval_input_data.jsonl"]
+sha256 = ["6a85310ca8ce15eff755aa08a3a4ff931c7e273e7515ebb3c492ea85fd8288f2"]
+n_questions = 541
+samples_per_question = 1
+
+[livecodebench]
+# LiveCodeBench code generation (lite tests), the newest file only: 175 problems of contests from
+# 2025-01-04 to 2025-04-06 (112 stdin/stdout, 63 starter-code) | the newest problems are the least
+# likely to be in the model's training data, and the five older files are another 4.3 GB. Published
+# scores usually cover other date windows, so they are not directly comparable.
+repo = "livecodebench/code_generation_lite"
+revision = "0fe84c3912ea0c4d4a78037083943e8f0c4dd505"
+files = ["test6.jsonl"]
+sha256 = ["bb4c364f71921c4495a6ad15abe1a927350b720009f4933e2e71f8af0f6fd1f5"]
+n_questions = 175
+samples_per_question = 1
+# Seconds per test case | 6 | the official evaluator's default.
+timeout_s = 6
+# Memory one solution may use, GB | 4 | the official evaluator's stated limit.
+memory_gb = 4
+# Solutions tested at the same time | 32 | half of the job's 64 CPU cores, so timing stays fair.
+workers = 32
+
+[aa_lcr]
+# AA-LCR v1.1 (Artificial Analysis Long Context Reasoning), 100 questions over document sets of
+# ~100k tokens. The longest prompt is 122,984 tokens (reinit, 4B tokenizer, measured 2026-12-19), so
+# prompt + the 81,920 cap stays inside the model's 262,144-token context.
+repo = "ArtificialAnalysis/AA-LCR"
+revision = "9a77ef56b717057ade24ceab4d273712a0b4f19e"
+files = ["AA-LCR_Dataset.csv", "extracted_text/AA-LCR_extracted-text.zip"]
+sha256 = ["aea5198982436fa774f616964bbeb34716de9e94368a123275b9355765c9b73b",
+          "5e839249826f6b9bd5324f0d139089c9dc481ccb3f212a6dfad00c51045d9d8a"]
+n_questions = 100
+samples_per_question = 1
+# The equality checker (src/judge_lcr.py), run by hand AFTER a run, never inside a job. The prompts
+# are the official v1.1 ones; the official judge is GPT-5.6 Luna (medium), so scores with another
+# judge are not directly comparable with published ones.
+judge_url = "https://api.deepseek.com/chat/completions"   # any OpenAI-compatible endpoint
+judge_model = "deepseek-v4-pro"
+# One line with the key, outside the repository.
+judge_key_file = "~/.deepseek/api_key"
+judge_workers = 8
+judge_timeout_s = 300

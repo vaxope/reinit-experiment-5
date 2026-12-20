@@ -5,6 +5,11 @@
 # confirmation):   scripts/deltaai/submit.sh pilot     /     scripts/deltaai/submit.sh full
 # Arguments after the script name go to src/generate.py (submit.sh passes --run-id and --pilot).
 #
+# The pilot also asks AIME, IFEval, LiveCodeBench and AA-LCR on the same server (user, 2026-12-19), one
+# run folder each: <run id>_<benchmark>. A full run asks GPQA only, unless BENCHMARKS is set when it
+# is submitted:   BENCHMARKS="aime ifeval livecodebench aa_lcr" scripts/deltaai/submit.sh full
+# After the server has stopped, every run folder is checked and scored (score_run.sh).
+#
 # Resources: 1 node, [server] dp_size GPUs (4 = a whole GH200 node, one model copy per GPU,
 # user 2026-11-27; tests/test_slime_container.py checks this line against the config), CPU cores
 # for the 4 SGLang processes, tokenization and the HTTP client, RAM for 4 copies loading the
@@ -27,4 +32,16 @@ cd "${SLURM_SUBMIT_DIR:-$(pwd)}"   # Slurm starts the job in the directory sbatc
 if [ -f scripts/deltaai/env.sh ]; then source scripts/deltaai/env.sh; fi
 
 echo "[job] $(date -u +%FT%TZ) run_control: args: $*"
-bash scripts/deltaai/serve_and_generate.sh "$@"
+case " $* " in *" --pilot "*) export BENCHMARKS="${BENCHMARKS-aime ifeval livecodebench aa_lcr}" ;; esac
+RUN_ID=""; prev=""
+for a in "$@"; do if [ "$prev" = --run-id ]; then RUN_ID="$a"; fi; prev="$a"; done
+
+status=0
+bash scripts/deltaai/serve_and_generate.sh "$@" || status=$?
+if [ "$status" -eq 143 ]; then exit 143; fi     # time limit: no time left to score; resubmit to resume
+for r in "runs/$RUN_ID" $(for b in ${BENCHMARKS:-}; do echo "runs/${RUN_ID}_$b"; done); do
+  if [ ! -f "$r/generations.jsonl" ]; then echo "[job] $r: nothing generated"; if [ "$status" -eq 0 ]; then status=1; fi; continue; fi
+  bash scripts/deltaai/score_run.sh "$r" || { s=$?; if [ "$status" -eq 0 ]; then status=$s; fi; }
+done
+echo "[job] $(date -u +%FT%TZ) done, status $status"
+exit "$status"

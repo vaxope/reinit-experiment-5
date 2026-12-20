@@ -26,10 +26,11 @@ def test_every_prompt_is_filled_once_and_starts_like_gpqa():
         assert think == default, b
 
 
-def test_length_limit_is_in_reinit_only():
+def test_every_prompt_asks_for_reasoning_under_1000_tokens():
     for b, (shared, _, reinit) in bp.PROMPTS.items():
         assert reinit.count("Try to keep the entire analysis under 1,000 tokens") == 1, b
-        assert "1,000 tokens" not in shared and "1-2 lines" not in shared, b
+        assert len(re.findall("[Tt]ry to keep your entire reasoning under 1,000 tokens", shared)) == 1, b
+        assert "eason step by step" in shared and "as much reasoning" not in shared, b
 
 
 def test_reinit_examples_close_the_block_and_answer_as_think_and_default():

@@ -2,7 +2,7 @@
 
 Two parts:
 
-1. **Control (done for Qwen3.5-2B; the current config is Qwen3.5-4B, run `control_4b_v2`):** an untrained Qwen model answering **GPQA Diamond** (198 multiple-choice questions) in three modes, with every input, output token and error logged. This is the baseline every trained model is compared against.
+1. **Control (done for Qwen3.5-2B; the current config is Qwen3.5-4B, run `control_4b_v3`):** an untrained Qwen model answering **GPQA Diamond** (198 multiple-choice questions) in three modes, with every input, output token and error logged. This is the baseline every trained model is compared against.
 2. **Training (pipeline built, no full run recorded here):** train the model in the `reinit` format with **DAPO** on SuperGPQA physics/chemistry/biology questions, using slime with rollout and training on **separate GPUs** (synchronous, 2 rollout + 2 training, no colocation), then evaluate it exactly like the control.
 
 | Mode | Prompt | Assistant turn starts with | Model writes |
@@ -29,7 +29,8 @@ Job 3611928, 0.94 SU, 2,376/2,376 generations, 0 errors, `check_run` PASS.
 | `configs/control.toml` | every control-run parameter, with its source |
 | `src/data.py` | pinned GPQA CSV to `data/gpqa_diamond.jsonl` |
 | `src/prompts.py` | exact model input per mode (GPQA / SuperGPQA prompt text); option shuffle |
-| `src/benchmark_prompts.py` | prompts for AIME, IFEval, LiveCodeBench and AA-LCR (not connected to a loader or scorer yet) |
+| `configs/benchmarks.toml`, `src/benchmarks.py`, `src/benchmark_prompts.py` | AIME 2025, IFEval, LiveCodeBench and AA-LCR: pinned sources, question files, prompts |
+| `src/benchmark_score.py`, `src/lcb_exec.py`, `src/judge_lcr.py` | their scoring: boxed integer, official checks, sandboxed code tests, LLM judge |
 | `src/extract.py` | answer extraction: rule `last_answer_field_v3` (strict field or answer line) and the lenient reading |
 | `src/generate.py` | sends prompts to SGLang, logs every generation (runs on DeltaAI) |
 | `src/check_run.py` | pass/fail checks of a finished run |
@@ -51,6 +52,15 @@ scripts/deltaai/submit.sh smoke|pilot|full        # on DeltaAI (after setup.sh)
 python3 -m src.check_run runs/<run>               # pass/fail checks
 python3 -m src.score runs/<run>/generations.jsonl # -> scored.jsonl, summary.md
 open viewer/index.html                            # load scored.jsonl
+```
+
+Other benchmarks (the pilot includes them; each gets its own folder `runs/<run>_<benchmark>`):
+
+```bash
+bash scripts/deltaai/setup_benchmarks.sh          # DeltaAI login node, once
+scripts/deltaai/submit.sh pilot                   # GPQA + the four benchmarks, checked and scored in the job
+python3 -m src.judge_lcr runs/<run>_aa_lcr        # on the PC: LLM judge for AA-LCR answers (sends them to DeepSeek)
+python3 -m src.benchmark_score runs/<run>_aa_lcr --overwrite
 ```
 
 ## Status

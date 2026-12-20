@@ -4,7 +4,8 @@ Purpose : after a run (smoke test, pilot, full), verify mechanically that the lo
           BEFORE anyone looks at accuracy. Prints one line per check and PASS/FAIL; exits 1 on
           any FAIL. Prints no GPQA text (only ids, counts and the last characters of outputs).
 Inputs  : runs/<run_id>/ (generations.jsonl, run_meta.jsonl), configs/control.toml,
-          data/gpqa_diamond.jsonl (to rebuild every prompt and compare).
+          data/gpqa_diamond.jsonl, or data/benchmarks/<name>.jsonl for a --benchmark run (to
+          rebuild every prompt and compare).
 Pipeline: generate.py -> [check_run] -> score.py -> viewer
 Checks  (FAIL):
   - run_meta: at least one start event; one config hash throughout
@@ -26,12 +27,11 @@ Usage: python -m src.check_run runs/<run_id>
 from __future__ import annotations
 
 import argparse
-import json
 import sys
 from collections import Counter
 from pathlib import Path
 
-from src import prompts
+from src import benchmarks, prompts
 from src.config import REPO_ROOT, load_config
 from src.data import load_questions
 from src.score import job_segments, read_jsonl
@@ -50,7 +50,6 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
     run_dir = Path(args.run_dir)
     cfg = load_config(args.config or (run_dir / "control.toml" if (run_dir / "control.toml").exists() else None) or REPO_ROOT / "configs" / "control.toml")
-    questions = {q["qid"]: q for q in load_questions(args.data or REPO_ROOT / cfg["data"]["output_path"])}
     fails, warns = [], []
 
     def fail(msg): fails.append(msg)
@@ -80,16 +79,18 @@ def main(argv=None) -> int:
     if len({m.get("config_sha256") for m in starts}) != 1:
         fail("run_meta: more than one config hash in this run")
     last = starts[-1]
+    benchmark = last.get("benchmark")       # None = GPQA
+    questions = {q["qid"]: q for q in (benchmarks.load_items(benchmark, path=args.data) if benchmark else
+                                       load_questions(args.data or REPO_ROOT / cfg["data"]["output_path"]))}
     print(f"run {last['run_id']}: {len(starts)} segment(s), sglang {last.get('sglang_version')}, "
           f"{last['n_questions']} questions x {last['samples_per_question']} samples, max_new_tokens {last['max_new_tokens']}")
 
     # --- records
-    recs = []
-    for i, line in enumerate((run_dir / "generations.jsonl").read_text().splitlines(), 1):
-        try:
-            recs.append(json.loads(line))
-        except json.JSONDecodeError:
-            fail(f"line {i}: not valid JSON")
+    # read_jsonl splits on newlines only; str.splitlines also splits on U+2028 and U+0085, which
+    # documents contain and json leaves unescaped
+    recs, bad = read_jsonl(run_dir / "generations.jsonl")
+    for b in bad:
+        fail(f"line {b['line']}: not valid JSON")
     try:
         from transformers import AutoTokenizer
         tok = AutoTokenizer.from_pretrained(cfg["model"]["name"], revision=cfg["model"]["revision"])
@@ -116,6 +117,11 @@ def main(argv=None) -> int:
         q = questions.get(r["qid"])
         if q is None:
             fail(f"{k}: qid not in data file")
+        elif benchmark:
+            if r["gold"] != q["gold"]:
+                fail(f"{k}: gold differs from the data file")
+            if r["input_text"] != benchmarks.build_text(benchmark, q, r["mode"]):
+                fail(f"{k}: input_text differs from benchmarks.build_text")
         else:
             opts, gold, order = prompts.shuffle_options(r["qid"], r["sample_idx"], q["correct"], q["wrong"], salt)
             if order != r["option_order"] or gold != r["gold"]:

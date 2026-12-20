@@ -24,7 +24,8 @@ regressions, across the code AND the configs.
 - Missing evidence is missing evidence, not proof of correctness.
 - Do not recommend changing experimental variables merely to improve metrics.
 - Do not conflate model sizes, checkpoints or experiments: `control_v1` is Qwen3.5-2B with the
-  old prompts; the current configs are Qwen3.5-4B with the final few-shot prompts
+  old prompts; `pilot_4b_v2` is the 4B before think/default got a length request; the current configs
+  are Qwen3.5-4B with the final few-shot prompts
   (`PROMPT_HASH` in `src/prompts.py`). Experiment-3 is a different repository.
 - GPQA text is test-only. You cannot read `data/`, `runs/` or `*.jsonl`; never quote questions.
 
@@ -68,8 +69,8 @@ pathological repetition:
   `src/score.py` and `summary.md` report as "length" (total vs analysis, mean vs median)?
 - Termination: stop tokens / EOS in the `src/generate.py` request and in rollouts; can the model
   continue after its answer? What does `finish_reason` distinguish?
-- Prompt structure (`src/prompts.py`): phrases that push for long or short output (reinit
-  asks for an analysis under 1,000 tokens; think/default set no limit), the few-shot examples as rendered after `.format`, anything
+- Prompt structure (`src/prompts.py`): phrases that push for long or short output (every
+  mode asks for under 1,000 tokens of reasoning), the few-shot examples as rendered after `.format`, anything
   inviting a second `<analysis>` block.
 - Sampling: presence penalty 0 (was 1.5 until 2026-12-19) at temperature 1.0, max_new_tokens 81,920 (eval) vs
   max_response_len 8,192 (training).
@@ -90,6 +91,20 @@ decontamination of the training data (`src/train_data.py`).
 Remaining code, Slurm scripts and configs: config values with no effect, values duplicated in
 two places that can drift, silent fallbacks or defaults, errors swallowed instead of logged,
 resume/restart paths that could mix runs, and tests that do not test what their name claims.
+
+### 6. The other benchmarks (AIME, IFEval, LiveCodeBench, AA-LCR; added 2026-12-19)
+Read `configs/benchmarks.toml`, `src/benchmarks.py`, `src/benchmark_prompts.py`,
+`src/benchmark_score.py`, `src/lcb_exec.py`, `src/judge_lcr.py`, the `--benchmark` paths of
+`src/generate.py` and `src/check_run.py`, `score_benchmark` in `src/reward.py`,
+`src/third_party/README.md`, `scripts/deltaai/score_run.sh`, `run_control.sbatch`,
+`serve_and_generate.sh`, `submit.sh`, `setup_benchmarks.sh` and `tests/test_benchmarks.py`.
+- Can a correct answer be scored wrong, or a wrong one correct (per benchmark; also an answer with
+  no result, an unclosed block, a truncated or failed generation)? Does anything fail silently?
+- Does each prompt ask for exactly the format its scorer reads, in all three modes?
+- Does the scoring follow the official rules, and is every deviation stated?
+- Can model-written code reach the repository, credentials, the network or other answers' results?
+- What breaks when a job is killed, resumed or scored twice?
+- Bash: quoting, `set -e`, exit statuses, variables that are unset or do not reach the job.
 
 ## Required output (Markdown only)
 

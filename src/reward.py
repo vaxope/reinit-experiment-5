@@ -19,6 +19,14 @@ Log     : every scored answer is appended, BEFORE slime uses the reward (Rule 4)
           and the analysis scripts read these. A logging failure stops the run (never dropped).
 Inputs  : a slime Sample (sample.response, .label, .status, .metadata, .tokens, ...).
           Config: $GAR_TRAIN_CONFIG (default configs/train_reinit.toml).
+Other benchmarks' answer formats (added 2026-12-19): a training question whose metadata has
+          "benchmark" (aime, ifeval, livecodebench, aa_lcr) plus "fields", "gold" and "check"
+          (src/benchmarks.py's item) is scored by src/benchmark_score.grade, the same code that scores
+          the evaluation runs; everything above (penalty, truncation, log) is unchanged. No training
+          data of that kind exists yet, and the benchmarks themselves must never be trained on.
+          aa_lcr: exact match only (no LLM judge in the training loop). livecodebench runs
+          model-written code ON THE TRAINING NODE, with process limits but without the evaluation's
+          container, so it needs $GAR_ALLOW_CODE_REWARD=1.
 Pipeline: slime rollout -> src/slime_hooks.generate -> SGLang -> [reward] -> dynamic-sampling filter
           (groups whose rewards are all equal are dropped) -> group-normalised advantages.
           Wired in by src/train_args.py as --custom-rm-path src.reward.reward.
@@ -27,13 +35,14 @@ slime API: slime awaits `rm(args, sample)` (slime/rollout/rm_hub/__init__.py asy
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import socket
 import time
 from pathlib import Path
 
-from src import extract
+from src import benchmark_score, benchmarks, extract, lcb_exec
 from src.train_args import DEFAULT_TRAIN_CONFIG, load_train_config
 from src.train_data import load_train_config as load_data_config
 
@@ -93,6 +102,32 @@ def score(response: str, label: str, mode: str, truncated: bool, cfg: dict, n_to
     }
 
 
+def score_benchmark(response: str, meta: dict, mode: str, truncated: bool, cfg: dict, n_tokens: int) -> dict:
+    """score() for a question of another benchmark's kind; the same keys in the result."""
+    name = meta["benchmark"]
+
+    def run_code(code: str) -> dict:
+        if os.environ.get("GAR_ALLOW_CODE_REWARD") != "1":
+            raise RuntimeError("a livecodebench reward runs model-written code on this node; set GAR_ALLOW_CODE_REWARD=1")
+        c = benchmarks.load_config()[name]
+        return lcb_exec.run_answer(code, meta["check"], c["timeout_s"], c["memory_gb"])
+    if truncated:
+        g = {"correct": False, "lenient_correct": False, "extracted": None, "lenient": None, "rule": "truncated", "detail": {}}
+    else:
+        g = benchmark_score.grade(name, meta, response, mode, run_code)
+    correct = bool(g["correct"])        # None = aa_lcr without an exact match
+    base = cfg["reward"]["correct"] if correct else cfg["reward"]["incorrect"]
+    penalty = overlong_penalty(n_tokens, cfg)
+    parts = extract.split_output(response, mode)
+    return {
+        "reward": base + penalty, "correctness_reward": base, "overlong_penalty": penalty,
+        "correct": correct, "truncated": truncated,
+        "extracted_answer": g["extracted"], "extraction_rule": g["rule"], "reward_rule": f"{name}_v1",
+        "analysis_closed": parts.get("analysis_closed"), "think_closed": parts.get("think_closed"),
+        "lenient_answer": g["lenient"], "lenient_correct": bool(g["lenient_correct"]),
+    }
+
+
 def log_record(sample, result: dict, mode: str) -> dict:
     meta = sample.metadata if isinstance(getattr(sample, "metadata", None), dict) else {}
     n = int(getattr(sample, "response_length", 0) or 0)
@@ -118,7 +153,7 @@ def write_log(rec: dict) -> None:
         f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
 
-def reward_one(sample) -> float:
+async def reward_one(sample) -> float:
     cfg = config()
     meta = sample.metadata if isinstance(getattr(sample, "metadata", None), dict) else {}
     mode = meta.get("prompt_mode", cfg["data"]["prompt_mode"])
@@ -126,7 +161,10 @@ def reward_one(sample) -> float:
     # Also by length, so a cut-off answer is never rewarded as correct if slime's status text for it
     # is not exactly "truncated" (unverified outside slime; audit 2026-12-09).
     truncated = status_name(sample) == "truncated" or n_tokens >= cfg["rollout"]["max_response_len"]
-    result = score(sample.response or "", sample.label, mode, truncated, cfg, n_tokens)
+    if meta.get("benchmark"):   # in a thread: a code answer may run for minutes, and slime awaits here
+        result = await asyncio.to_thread(score_benchmark, sample.response or "", meta, mode, truncated, cfg, n_tokens)
+    else:
+        result = score(sample.response or "", sample.label, mode, truncated, cfg, n_tokens)
     write_log(log_record(sample, result, mode))
     # Correctness for the DAPO dynamic-sampling filter (src/dapo_filters.py), on the Sample object
     # itself: the filter must decide on right/wrong, not on the reward (which has the overlong
@@ -138,5 +176,5 @@ def reward_one(sample) -> float:
 async def reward(args, sample, **kwargs):
     """slime's custom reward entry point (--custom-rm-path src.reward.reward)."""
     if isinstance(sample, list):
-        return [reward_one(s) for s in sample]
-    return reward_one(sample)
+        return list(await asyncio.gather(*(reward_one(s) for s in sample)))
+    return await reward_one(sample)

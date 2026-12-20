@@ -6,8 +6,12 @@ Purpose : the exact prompt text per benchmark and mode, agreed with the user on 
 Inputs  : a benchmark name, a mode (think, default, reinit) and the benchmark's fields (FIELDS).
 Outputs : build_text -> the complete prompt string, with the same chat markers and assistant
           starts as GPQA (src/prompts.wrap_turns).
-Pipeline: NOT connected yet. src/data.py, src/generate.py, src/score.py and src/reward.py handle
-          only multiple-choice questions; each benchmark still needs its own loader and scorer.
+Pipeline: src/benchmarks.py (questions) -> [benchmark_prompts] -> src/generate.py --benchmark ->
+          src/benchmark_score.py.
+
+Every mode asks for reasoning under 1,000 tokens (user, 2026-12-19). IFEval's think/default prompt asks
+for silent reasoning: in default mode everything the model writes is checked, so visible reasoning
+would break constraints such as word counts or "no commas".
 
 think and default share one user prompt and send no system turn; reinit has both. All examples are
 synthetic (no benchmark items). Where the final answer goes:
@@ -36,7 +40,9 @@ FIELDS = {
 # ---------------------------------------------------------------------- aime
 AIME_PROMPT = r"""Solve the following competition mathematics problem. The answer is an integer from 0 to 999.
 
-The examples below show the final-answer format. Their reasoning is short because the problems are easy; use as much reasoning as your problem needs.
+Try to keep your entire reasoning under 1,000 tokens.
+
+The examples below show the final-answer format.
 
 Example 1
 Problem: How many positive integers less than 100 are divisible by 3 or 5?
@@ -114,7 +120,7 @@ Please put your final answer within \boxed{} after </analysis>."""
 # ---------------------------------------------------------------------- ifeval
 IFEVAL_PROMPT = r"""Respond to the following request and follow every instruction in it exactly.
 
-Output only the response itself. Do not add an introduction, an explanation, or a note about the instructions unless the request asks for one.
+Reason step by step about every instruction silently, and try to keep your entire reasoning under 1,000 tokens. Output only the response itself. Do not add an introduction, an explanation, or a note about the instructions unless the request asks for one.
 
 Use these examples as a guide to the expected final-answer format.
 
@@ -195,9 +201,9 @@ Request: {question}"""
 # ---------------------------------------------------------------------- livecodebench
 LIVECODEBENCH_PROMPT = r"""Write a correct and efficient Python program for the following programming problem.
 
-Reason step by step about the algorithm, its complexity, and edge cases before giving your code. Put the complete solution in exactly one ```python code block at the end.
+Reason step by step about the algorithm, its complexity, and edge cases, and try to keep your entire reasoning under 1,000 tokens. This limit does not apply to the final code. Put the complete solution in exactly one ```python code block at the end.
 
-The examples below show the final-answer format. Their reasoning is short because the problems are easy; use as much reasoning as your problem needs.
+The examples below show the final-answer format.
 
 Example 1
 Question: Given N (N <= 200000) and then N integers, print the number of distinct values.
@@ -355,7 +361,7 @@ Now solve the following problem.
 # ---------------------------------------------------------------------- aa_lcr
 AA_LCR_PROMPT = r"""Answer a question that requires combining information from several documents.
 
-The examples below show the final-answer format. Their reasoning is short because the questions are easy; use as much reasoning as your question needs.
+The examples below show the final-answer format.
 
 Example 1
 Documents: [Report 2023] Northwind revenue was $120 million. [Report 2024] Northwind revenue was $150 million.
@@ -394,7 +400,7 @@ START QUESTION
 
 END QUESTION
 
-Reason step by step through the relevant facts and any calculation, then give one definitive answer on the last line as "Final answer: ...". Include every item, unit, and format the question asks for."""
+Reason step by step through the relevant facts and any calculation, and try to keep your entire reasoning under 1,000 tokens. Then give one definitive answer on the last line as "Final answer: ...". Include every item, unit, and format the question asks for."""
 
 AA_LCR_REINIT_SYSTEM = r"""You are an expert analyst of long business, legal, government, and academic documents. You combine evidence across documents precisely and rely only on what they state."""
 

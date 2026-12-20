@@ -16,7 +16,7 @@ Checks  : both runs must cover the same (qid, sample_idx, mode) keys, use the sa
 Inputs  : runs/<baseline>/scored.jsonl, runs/<trained>/scored.jsonl, configs/control.toml.
 Output  : a Markdown table on stdout (paste into the vault note); --json for machine use.
 Pipeline: eval_trained.sbatch -> score.py -> [compare_runs] -> vault report.
-Usage   : python3 -m src.compare_runs runs/control_4b_v2 runs/eval_train_reinit_4b_dapo_v2_step40 [--json]
+Usage   : python3 -m src.compare_runs runs/control_4b_v3 runs/eval_train_reinit_4b_dapo_v3_step40 [--json]
 """
 from __future__ import annotations
 
@@ -137,7 +137,7 @@ def markdown(res: dict, names: tuple[str, str]) -> str:
 
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("baseline", help="runs/control_4b_v2")
+    ap.add_argument("baseline", help="runs/control_4b_v3")
     ap.add_argument("trained", help="runs/eval_<run>_step<N>")
     ap.add_argument("--config", default=None)
     ap.add_argument("--json", action="store_true")

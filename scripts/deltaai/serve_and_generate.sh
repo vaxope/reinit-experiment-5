@@ -14,6 +14,8 @@
 #   4. run src/generate.py (it re-checks health, template hash and parity, then generates)
 #   5. on ANY exit (success, error, Slurm time-limit SIGTERM): stop the server
 # Exit status = generate.py's (0 ok, 3 = some generations logged errors, other = failure).
+# BENCHMARKS (optional, e.g. "aime ifeval"): after GPQA, the same command is repeated on the same
+# server with --benchmark <name> for each; exit status = the first one that is not 0.
 #
 # Local test mode: CONTAINER_EXEC="" PYTHON=.venv/bin/python SGLANG_SERVER_MODULE=tests.fake_sglang
 set -euo pipefail
@@ -84,6 +86,15 @@ set +e
 # generate.py uses its default configs/control.toml, exactly as before.
 run "$PYTHON" -m src.generate --server-url "http://$HOST:$PORT" ${CONTROL_CONFIG:+--config "$CONTROL_CONFIG"} "$@"
 status=$?
-set -e
 echo "[serve] generate.py exited with status $status"
+last=$status
+for b in ${BENCHMARKS:-}; do
+  # 4 = hung server, 143 = time limit: nothing more can be generated in this job
+  if [ "$last" -eq 4 ] || [ "$last" -eq 143 ]; then echo "[serve] $b not started"; continue; fi
+  run "$PYTHON" -m src.generate --server-url "http://$HOST:$PORT" ${CONTROL_CONFIG:+--config "$CONTROL_CONFIG"} "$@" --benchmark "$b"
+  last=$?
+  echo "[serve] generate.py --benchmark $b exited with status $last"
+  if [ "$status" -eq 0 ]; then status=$last; fi
+done
+set -e
 exit "$status"

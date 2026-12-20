@@ -74,7 +74,7 @@ MCQ_FORMAT_INSTRUCTION = (
 )
 
 # Short synthetic examples (one per domain) teach the answer format without using GPQA
-# questions. The prompt says their short reasoning is not a length limit (user, 2026-12-19).
+# questions. Every mode asks for reasoning under 1,000 tokens (user, 2026-12-19).
 # They are shared by Think and Default so those modes retain identical user prompts; only
 # their assistant prefixes differ.
 FEW_SHOT_EXAMPLES = """\
@@ -116,9 +116,9 @@ QUESTION_PROMPT = (
     """\
 Answer the following multiple-choice question.
 
-Reason step by step before giving your final answer. Do not respond with only a bare answer letter.
+Reason step by step, and try to keep your entire reasoning under 1,000 tokens. Do not respond with only a bare answer letter.
 
-The examples below show the final-answer format. Their reasoning is short because the questions are easy; use as much reasoning as your question needs.
+The examples below show the final-answer format.
 
 """
     + FEW_SHOT_EXAMPLES

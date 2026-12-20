@@ -25,10 +25,10 @@
 [run]
 # Name of the run: output folder runs/<name>/ and the checkpoint folder name. DAPO values decided
 # 2026-11-27; the name stays unless a value changes before the run starts (then a new name).
-# v2 (2026-12-19, never run before these changes) = v1 with presence_penalty 0.0 instead of 1.5
+# v3 (2026-12-19; v2 was never run, renamed when the prompts changed again) = v1 with presence_penalty 0.0 instead of 1.5
 # ([sampling]), the rewritten prompts, the 8,192-token cap with the penalty from 2,048 tokens
 # ([rollout], [overlong]) and 8 questions x 32 answers per step ([rollout]).
-name = "train_reinit_4b_dapo_v2"
+name = "train_reinit_4b_dapo_v3"
 # Megatron's global seed | 1234 | slime default (`--seed`), as Experiment-3.
 seed = 1234
 # Steps to run (`--num-rollout`): one step = one batch of rollouts + one optimizer update.
@@ -373,7 +373,7 @@ min_train_min = 30
 control_run_in_job = true
 # Run id of that control run | user/CLAUDE.md naming (new model + new prompts = new name).
 # v2 (2026-12-19): presence_penalty 0.0; control_4b_v1 sampled with 1.5, so it is not comparable.
-control_run_id = "control_4b_v2"
+control_run_id = "control_4b_v3"
 # Most minutes the in-job control run may take before it is stopped (SIGTERM: generate.py saves
 # what it has; the rest resumes later) | 240 | ESTIMATE: control_v1 (2B, 1 GPU) took 54 min; the 4B on
 # 4 copies should take about as long. 240 caps the damage of a hang at 4 h of the training job.

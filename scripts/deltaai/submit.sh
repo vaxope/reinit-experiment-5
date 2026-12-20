@@ -2,7 +2,7 @@
 # scripts/deltaai/submit.sh: the ONE way to submit DeltaAI jobs, control and training (run on a login node).
 #
 # Usage:  scripts/deltaai/submit.sh smoke            [--dry-run]
-#         scripts/deltaai/submit.sh pilot [RUN_ID]   [--dry-run]   (default RUN_ID pilot_4b_v2)
+#         scripts/deltaai/submit.sh pilot [RUN_ID]   [--dry-run]   (default RUN_ID pilot_4b_v3)
 #         scripts/deltaai/submit.sh full  [RUN_ID]   [--dry-run]   (default RUN_ID = [job] control_run_id)
 #         scripts/deltaai/submit.sh build-slime      [--dry-run]   (slime training image, build_slime.sbatch)
 #         scripts/deltaai/submit.sh slime-setup      [--dry-run]   (config checks, weights -> Megatron + round
@@ -26,6 +26,8 @@
 # confirmation (showing the account's remaining balance from `accounts`), then calls sbatch with --account/--partition/--time added on the command
 # line (those can't be hard-coded in the .sbatch files because they differ per user).
 # --dry-run prints the sbatch command without submitting.
+# pilot: GPQA + AIME + IFEval + LiveCodeBench + AA-LCR, 20 questions x 3 modes each (needs
+# scripts/deltaai/setup_benchmarks.sh once); BENCHMARKS="" submit.sh pilot = GPQA only.
 # Re-submitting the same pilot/full command after a time-limit kill RESUMES the run.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -45,7 +47,7 @@ case "$KIND" in
   # Default run ids: the 4B control (configs/control.toml since 2026-11-27); control_v1/pilot_v1 are
   # the finished 2B runs, which generate.py would refuse to resume with another config anyway.
   # full: 06:00:00 as env.example.sh (control_v1 took 54 min on 1 GPU; now [server] dp_size GPUs).
-  pilot) TIME="${PILOT_TIME:-01:30:00}"; SCRIPT=scripts/deltaai/run_control.sbatch; JOB_ARGS=(--run-id "${2:-pilot_4b_v2}" --pilot) ;;
+  pilot) TIME="${PILOT_TIME:-01:30:00}"; SCRIPT=scripts/deltaai/run_control.sbatch; JOB_ARGS=(--run-id "${2:-pilot_4b_v3}" --pilot) ;;
   # default run id = [job] control_run_id, the run training and evaluation compare against (one place)
   full)  TIME="${FULL_TIME:-06:00:00}";  SCRIPT=scripts/deltaai/run_control.sbatch
          CTL_DEFAULT="$(sed -n 's/^control_run_id = "\(.*\)".*/\1/p' configs/train_reinit.toml)"
@@ -69,6 +71,16 @@ esac
 for v in DELTAAI_ACCOUNT DELTAAI_PARTITION; do
   case "${!v:-}" in ""|"<"*) echo "$v is not set in scripts/deltaai/env.sh"; exit 1 ;; esac
 done
+
+# The benchmark files must exist before the queue wait, not after it (2026-12-19).
+if [ "$KIND" = pilot ]; then export BENCHMARKS="${BENCHMARKS-aime ifeval livecodebench aa_lcr}"; fi
+if [ "$KIND" = pilot ] || [ "$KIND" = full ]; then
+  for b in ${BENCHMARKS:-}; do
+    if [ ! -f "data/benchmarks/$b.jsonl" ] || { [ "$b" = ifeval ] && [ ! -d data/benchmarks/deps/nltk_data ]; }; then
+      echo "$b is not prepared: bash scripts/deltaai/setup_benchmarks.sh   (or BENCHMARKS=\"\" for GPQA only). Not submitted."; exit 1
+    fi
+  done
+fi
 
 # Preflight for the training setup/smoke job (2026-11-24): everything that would otherwise stop the
 # job only AFTER its queue wait is checked here, on the login node, in seconds. The login node's
@@ -148,7 +160,7 @@ case "$KIND" in
   setup-train) DESC="the 4B control run ([job] control_run_id) first, then slime-setup + smoke (skipped if passed at this code) + train + evaluation, one queue wait" ;;
   hold) DESC="hold a 4-GPU node with code-server; on arrival run: ${JOB_ARGS[*]:-nothing}; retries inside it with in_alloc.sh. CHARGED WHILE HELD (released after success or when idle)" ;;
   eval-trained) DESC="convert + check + GPQA evaluation (198 x 4 x 3 modes, control settings) of checkpoint '${JOB_ARGS[0]}'" ;;
-  *) DESC="${JOB_ARGS[*]}" ;;
+  *) DESC="${JOB_ARGS[*]}; GPQA${BENCHMARKS:+ + $BENCHMARKS}" ;;
 esac
 echo "Job:       $KIND ($DESC)"
 echo "Request:   1 node, $GPUS GPU(s), time limit $TIME on partition $DELTAAI_PARTITION, account $DELTAAI_ACCOUNT"

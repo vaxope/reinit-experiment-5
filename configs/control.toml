@@ -82,7 +82,7 @@ shuffle_salt = "gpqa-control-v1"
 # temperature and the kept top-k/top-p token set, never a penalty (megatron_utils/loss.py
 # get_log_probs_and_entropy): with 1.5 the update would treat answers as drawn from a distribution
 # they were not drawn from. src/train_args.py refuses a penalty. The card's reason for 1.5 is
-# repetition: watch n_looping in summary.json in the pilot. New run names: pilot_4b_v2, control_4b_v2.
+# repetition: watch n_looping in summary.json in the pilot. New run names: pilot_4b_v3, control_4b_v3.
 status = "confirmed"      # informational only: the record of the user's decision; no code reads it
 temperature = 1.0         # no rescaling of the model's distribution
 top_p = 0.95              # sample only from the smallest token set holding 95% probability

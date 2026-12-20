@@ -41,6 +41,7 @@ Usage (normally via scripts/deltaai/*.sbatch, not by hand):
   python -m src.generate --run-id pilot_v1 --pilot
   python -m src.generate --run-id control_v1
   python -m src.generate --run-id eval_train_reinit_v1_step80 --checkpoint <converted dir>
+  python -m src.generate --run-id pilot_4b_v3 --pilot --benchmark aime   # -> runs/pilot_4b_v3_aime
   python -m src.generate --run-id smoke_123 --limit-questions 2 --samples 1 --max-new-tokens 2048
 """
 from __future__ import annotations
@@ -62,7 +63,7 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 from pathlib import Path
 
-from src import prompts
+from src import benchmark_prompts, benchmarks, prompts
 from src.config import REPO_ROOT, load_config
 from src.data import load_questions
 from src.schema import GENERATION_FIELDS
@@ -166,9 +167,14 @@ def load_tokenizer(cfg: dict, checkpoint: str | None = None):
     return tok
 
 
-def check_parity(tok, questions: list[dict], cfg: dict) -> None:
+def check_parity(tok, questions: list[dict], cfg: dict, benchmark: str | None = None) -> None:
     """Gate 3 again, at run time, on real questions: our text must equal the official one."""
     for q in questions[:3]:
+        if benchmark:
+            for mode in cfg["prompt"]["modes"]:
+                if not benchmarks.parity_ok(tok, benchmark, q, mode):
+                    sys.exit(f"Template parity FAILED for {q['qid']} mode={mode}")
+            continue
         opts, _, _ = prompts.shuffle_options(q["qid"], 0, q["correct"], q["wrong"], cfg["prompt"]["shuffle_salt"])
         for mode in cfg["prompt"]["modes"]:
             rep = prompts.check_against_tokenizer(tok, mode, q["question"], opts)
@@ -198,17 +204,21 @@ def existing_keys(path: Path) -> tuple[set, set]:
 
 
 # ---------------------------------------------------------------- one generation
-def build_request(q: dict, sample_idx: int, mode: str, tok, cfg: dict, max_new: int) -> dict:
+def build_request(q: dict, sample_idx: int, mode: str, tok, cfg: dict, max_new: int,
+                  benchmark: str | None = None) -> dict:
     """Everything known before the request is sent (it all goes into the record)."""
-    salt = cfg["prompt"]["shuffle_salt"]
-    options, gold, order = prompts.shuffle_options(q["qid"], sample_idx, q["correct"], q["wrong"], salt)
-    text = prompts.build_text(mode, q["question"], options)
+    if benchmark:       # no options, so nothing is shuffled: option_order and seed stay null
+        gold, order, seed, text = q["gold"], None, None, benchmarks.build_text(benchmark, q, mode)
+    else:
+        salt = cfg["prompt"]["shuffle_salt"]
+        options, gold, order = prompts.shuffle_options(q["qid"], sample_idx, q["correct"], q["wrong"], salt)
+        seed, text = prompts.shuffle_seed(salt, q["qid"], sample_idx), prompts.build_text(mode, q["question"], options)
     ids = tok(text, add_special_tokens=False)["input_ids"]  # template text already has its markers
     sampling = {k: cfg["sampling"][k] for k in SAMPLING_KEYS}
     sampling["max_new_tokens"] = max_new
     sampling.update(DECODE_PARAMS)
     return {"qid": q["qid"], "sample_idx": sample_idx, "mode": mode, "gold": gold,
-            "option_order": order, "seed": prompts.shuffle_seed(salt, q["qid"], sample_idx),
+            "option_order": order, "seed": seed,
             "input_text": text, "input_token_ids": ids, "sampling_params": sampling}
 
 
@@ -348,7 +358,8 @@ def append_jsonl(path: Path, obj: dict) -> None:
         os.fsync(f.fileno())
 
 
-def check_run_dir(run_dir: Path, cfg: dict, model_sha256: str | None = None) -> None:
+def check_run_dir(run_dir: Path, cfg: dict, model_sha256: str | None = None,
+                  prompt_hash: str = prompts.PROMPT_HASH, data_sha256: str | None = None) -> None:
     """A run directory belongs to exactly one config (and one trained checkpoint): refuse to mix."""
     meta = run_dir / "run_meta.jsonl"
     if not meta.exists():
@@ -360,9 +371,11 @@ def check_run_dir(run_dir: Path, cfg: dict, model_sha256: str | None = None) -> 
                  f"{cfg['_meta']['sha256']}. Use a new --run-id (CLAUDE.md Rule 3).")
     # The prompt text lives in src/prompts.py, not in the config: a prompt edit between two job
     # segments would otherwise mix two prompts in one run (review 2026-11-27, few-shot prompts).
-    if first.get("prompt_hash") != prompts.PROMPT_HASH:
-        sys.exit(f"{run_dir} was started with prompt hash {first.get('prompt_hash')}, src/prompts.py is now "
-                 f"{prompts.PROMPT_HASH}. Use a new --run-id (CLAUDE.md Rule 3).")
+    if first.get("prompt_hash") != prompt_hash:
+        sys.exit(f"{run_dir} was started with prompt hash {first.get('prompt_hash')}, src/ now has "
+                 f"{prompt_hash}. Use a new --run-id (CLAUDE.md Rule 3).")
+    if first.get("data_sha256") != data_sha256:     # benchmarks only (null for GPQA, whose source is pinned)
+        sys.exit(f"{run_dir} was started with another question file ({first.get('data_sha256')}). Use a new --run-id.")
     started = (first.get("checkpoint") or {}).get("model_sha256")
     if started != model_sha256:
         sys.exit(f"{run_dir} was started with model {started}, this job serves {model_sha256}. Use a new --run-id.")
@@ -377,6 +390,8 @@ def parse_args(argv):
     ap.add_argument("--server-url", default=None, help="default http://[server] host:port")
     ap.add_argument("--runs-dir", default=str(REPO_ROOT / "runs"))
     ap.add_argument("--pilot", action="store_true", help="first [generation] pilot_n_questions questions x pilot samples")
+    ap.add_argument("--benchmark", choices=benchmarks.NAMES, default=None,
+                    help="ask this benchmark instead of GPQA; its name is added to the run id")
     ap.add_argument("--retry-errors", action="store_true", help="re-send keys whose only records are errors")
     ap.add_argument("--concurrency", type=int, default=None, help="override [generation] concurrency (speed only)")
     ap.add_argument("--checkpoint", default=None,
@@ -392,7 +407,10 @@ def parse_args(argv):
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     cfg = load_config(args.config) if args.config else load_config()
-    gen = cfg["generation"]
+    gen, bench_cfg = cfg["generation"], benchmarks.load_config()
+    if args.benchmark:
+        args.run_id += f"_{args.benchmark}"     # one folder per benchmark, e.g. pilot_4b_v3_aime
+    prompt_hash = benchmark_prompts.PROMPT_HASHES[args.benchmark] if args.benchmark else prompts.PROMPT_HASH
 
     overrides = {k: v for k, v in (("limit_questions", args.limit_questions), ("samples", args.samples),
                                    ("max_new_tokens", args.max_new_tokens)) if v is not None}
@@ -414,17 +432,25 @@ def main(argv: list[str] | None = None) -> int:
                       "source": manifest.get("source"), "check": manifest.get("check")}
         print(f"[generate] trained checkpoint {checkpoint['dir']} (model_sha256 {checkpoint['model_sha256']})", flush=True)
 
-    questions = load_questions(args.data or (REPO_ROOT / cfg["data"]["output_path"]))
-    n_q = gen["pilot_n_questions"] if args.pilot else len(questions)
+    if args.benchmark:
+        questions = benchmarks.load_items(args.benchmark, bench_cfg, args.data)
+        with Path(args.data or benchmarks.data_path(args.benchmark, bench_cfg)).open("rb") as f:
+            data_sha256 = hashlib.file_digest(f, "sha256").hexdigest()
+        n_pilot, n_full_samples = bench_cfg["general"]["pilot_n_questions"], bench_cfg[args.benchmark]["samples_per_question"]
+    else:
+        questions = load_questions(args.data or (REPO_ROOT / cfg["data"]["output_path"]))
+        data_sha256 = None
+        n_pilot, n_full_samples = gen["pilot_n_questions"], gen["samples_per_question"]
+    n_q = min(n_pilot, len(questions)) if args.pilot else len(questions)
     n_q = min(n_q, args.limit_questions or n_q)
-    n_samples = args.samples or (gen["pilot_samples_per_question"] if args.pilot else gen["samples_per_question"])
+    n_samples = args.samples or (gen["pilot_samples_per_question"] if args.pilot else n_full_samples)
     max_new = args.max_new_tokens or gen["max_new_tokens"]
     concurrency = args.concurrency or gen["concurrency"]
     selected = questions[:n_q]
 
     # --- safety checks (before touching the run directory)
     tok = load_tokenizer(cfg, checkpoint["dir"] if checkpoint else None)
-    check_parity(tok, selected, cfg)
+    check_parity(tok, selected, cfg, args.benchmark)
     think_close_id = tok.convert_tokens_to_ids("</think>")
     base = args.server_url or f"http://{cfg['server']['host']}:{cfg['server']['port']}"
     waited = wait_for_server(base, gen["server_wait_timeout_s"])
@@ -444,7 +470,7 @@ def main(argv: list[str] | None = None) -> int:
 
     run_dir = Path(args.runs_dir) / args.run_id
     run_dir.mkdir(parents=True, exist_ok=True)
-    check_run_dir(run_dir, cfg, checkpoint["model_sha256"] if checkpoint else None)
+    check_run_dir(run_dir, cfg, checkpoint["model_sha256"] if checkpoint else None, prompt_hash, data_sha256)
     if not (run_dir / "control.toml").exists():
         shutil.copy(cfg["_meta"]["path"], run_dir / "control.toml")
     log_path = run_dir / "generations.jsonl"
@@ -460,7 +486,8 @@ def main(argv: list[str] | None = None) -> int:
     append_jsonl(run_dir / "run_meta.jsonl", {
         "event": "start", "time": utc_now(), "run_id": args.run_id, "host": socket.gethostname(),
         "slurm_job_id": os.environ.get("SLURM_JOB_ID"), "gpus": gpus,
-        "git": git_state(), "config_sha256": cfg["_meta"]["sha256"], "prompt_hash": prompts.PROMPT_HASH,
+        "git": git_state(), "config_sha256": cfg["_meta"]["sha256"], "prompt_hash": prompt_hash,
+        "benchmark": args.benchmark, "data_sha256": data_sha256, "benchmarks_sha256": bench_cfg["_meta"]["sha256"] if args.benchmark else None,
         "chat_template_sha256": cfg["model"]["chat_template_sha256"], "server_url": base,
         "server_wait_s": round(waited, 1), **facts, "pilot": args.pilot, "overrides": overrides,
         "checkpoint": checkpoint,
@@ -476,7 +503,7 @@ def main(argv: list[str] | None = None) -> int:
 
     revision = f"trained:{checkpoint['model_sha256']}" if checkpoint else cfg["model"]["revision"]
     static = {"run_id": args.run_id, "model": cfg["model"]["name"], "model_revision": revision,
-              "chat_template_hash": cfg["model"]["chat_template_sha256"][:16], "prompt_hash": prompts.PROMPT_HASH,
+              "chat_template_hash": cfg["model"]["chat_template_sha256"][:16], "prompt_hash": prompt_hash,
               "sglang_version": facts.get("sglang_version"), "slurm_job_id": os.environ.get("SLURM_JOB_ID")}
     n_done = n_err = out_tokens = 0
 
@@ -498,7 +525,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         futures = {}
         for q, s, m in jobs:
-            req = build_request(q, s, m, tok, cfg, max_new)
+            req = build_request(q, s, m, tok, cfg, max_new, args.benchmark)
             futures[pool.submit(run_one, req, base, tok, think_close_id, gen["request_timeout_s"])] = req
         pending = set(futures)
         while pending:
