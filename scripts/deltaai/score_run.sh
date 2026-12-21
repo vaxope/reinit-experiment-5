@@ -12,6 +12,7 @@
 #            copied to DeltaAI).
 # Exit status: non-zero if scoring failed or check_run found problems.
 set -euo pipefail
+if [ -f "$(dirname "$0")/env.sh" ]; then source "$(dirname "$0")/env.sh"; fi   # run by hand, not only from the job
 source "$(dirname "$0")/common.sh"
 cd "$REPO_DIR"
 RUN="${1:?usage: score_run.sh runs/<run>}"

@@ -203,6 +203,13 @@ def build(name: str, cfg: dict, overwrite: bool = False) -> Path:
     return out
 
 
+def make_private(top: Path) -> None:
+    """Remove group/world write bits under top. NLTK 3.10 refuses data another account could
+    rewrite, and DeltaAI's /projects gives new files the group write bit (pilot job 3822066)."""
+    for p in [top, *top.rglob("*")]:
+        p.chmod(p.stat().st_mode & ~0o022)
+
+
 def install_deps(cfg: dict) -> None:
     """The IFEval checker's packages and sentence-splitter data, into [general] deps_dir."""
     g = cfg["general"]
@@ -213,6 +220,7 @@ def install_deps(cfg: dict) -> None:
     subprocess.run([sys.executable, "-m", "pip", "install", "--no-deps", "--target", str(deps), *g["deps"]], check=True)
     with zipfile.ZipFile(punkt) as z:
         z.extractall(deps / "nltk_data" / "tokenizers")
+    make_private(deps / "nltk_data")
     print(f"[benchmarks] IFEval checker packages -> {deps}", flush=True)
 
 

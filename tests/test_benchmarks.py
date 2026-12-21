@@ -80,6 +80,17 @@ def test_ifeval_official_checks():
     assert not g["correct"] and g["lenient_correct"]        # loose drops the first line
 
 
+def test_nltk_data_made_private():
+    if os.name != "posix":
+        return "SKIP needs POSIX file modes"
+    with tempfile.TemporaryDirectory() as d:
+        top = Path(d) / "nltk_data"; (top / "t").mkdir(parents=True); (top / "t" / "f").write_text("x")
+        for p in (top, top / "t", top / "t" / "f"):
+            p.chmod(0o777)
+        benchmarks.make_private(top)
+        assert all(not (p.stat().st_mode & 0o022) for p in (top, top / "t", top / "t" / "f"))
+
+
 def test_aa_lcr_exact_match_then_judge():
     g = lambda out, verdict=None: bs.grade("aa_lcr", LCR, out, "default", verdict=verdict)["correct"]
     assert g("Work.\n**Final answer: twelve  percent.**") is True
