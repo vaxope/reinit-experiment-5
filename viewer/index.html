@@ -21,8 +21,14 @@
   Rule 5  : GPQA text appears only because you load a local run file. Never publish this
             page with data embedded, and never commit run files.
 
+  Several runs can be loaded at once (e.g. a control's GPQA folder and its benchmark folders
+  control_4b_v3_aime, _ifeval, _livecodebench, _aa_lcr): the tiles are per run and mode, and
+  the Run filter picks one.
   Answer highlighting uses the same two patterns as src/extract.py rule v3 (the strict
-  "answer": "X" field and the answer line, e.g. answer: X).
+  "answer": "X" field and the answer line, e.g. answer: X) for GPQA; for the other benchmarks
+  (told apart by scoring_rule_version) src/benchmark_score.py's: \boxed{} (AIME) and the
+  "Final answer:" line (AA-LCR). IFEval and LiveCodeBench have no answer field: their checks
+  (instructions followed, test result) are shown as "score detail".
   The reasoning/answer split mirrors src/extract.py: in think mode the text before the
   FIRST "</think>" is reasoning; in reinit mode the text before the FIRST "</analysis>";
   in default mode everything is visible. Correctness is
@@ -34,6 +40,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Trajectory Viewer</title>
 <style>
+.runhead { font-size: 15px; margin: 14px 0 6px; font-family: ui-monospace, monospace; }
 :root {
   color-scheme: light;
   --bg: #f6f6f4; --surface: #fcfcfb; --surface-2: #f0efec; --border: #dddcd7;
@@ -165,6 +172,7 @@ mark.ans.final { background: var(--hl-final); outline: 1px solid var(--warning);
     <div id="tiles"></div>
     <div id="filters" class="card">
       <input id="q" type="search" placeholder="Search question id (e.g. rec06pn)…" aria-label="Search question id">
+      <label>Run <select id="f-run"></select></label>
       <label>Mode <select id="f-mode"></select></label>
       <label>Sample <select id="f-sample"></select></label>
       <label>Finish <select id="f-finish"></select></label>
@@ -212,6 +220,22 @@ function answerFields(text) {
   const out = [];
   for (const m of all) if (!out.length || m.index >= out[out.length - 1].index + out[out.length - 1][0].length) out.push(m);
   return out;
+}
+// Other benchmarks (2026-12-19): the answer marks src/benchmark_score.py reads, by scoring_rule_version.
+const BENCH_ANSWER = { aime_v1: /\\boxed\s*\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}/g,
+                       aa_lcr_v1: /^[\s*_#>]*final answer[\s*_]*:.*$/gim };
+const benchOf = (r) => /^(aime|ifeval|livecodebench|aa_lcr)_v\d+$/.test(r.scoring_rule_version || "") ? r.scoring_rule_version : null;
+function answerMarks(text, r) {
+  const b = benchOf(r);
+  return !b ? answerFields(text) : BENCH_ANSWER[b] ? [...text.matchAll(BENCH_ANSWER[b])] : [];
+}
+// One line for the score detail of a benchmark record (what decided correct/wrong).
+function scoreDetail(r) {
+  const d = r.extraction_detail;
+  if (!benchOf(r) || !d || typeof d !== "object") return null;
+  if (Array.isArray(d.instructions)) return d.instructions.map((x, i) => `${x} ${d.followed?.[i] ? "✓" : "✗"}`).join(" · ");
+  if ("result" in d) return `${d.result}${d.n_tests != null ? ` (${d.n_tests} tests)` : ""}`;
+  return Object.entries(d).map(([k, v]) => `${k}: ${typeof v === "object" ? JSON.stringify(v) : v}`).join(" · ") || null;
 }
 const THINK_CLOSE = "</think>";
 const ANALYSIS_CLOSE = "</analysis>";                     // src/prompts.ANALYSIS_CLOSE (reinit mode)
@@ -308,7 +332,7 @@ async function loadFiles(fileList) {
   if (unscored) PROBLEMS.push(`${unscored} records are unscored (raw generations). Run "python3 -m src.score <file>" and load scored.jsonl to see correctness.`);
   $("drop").hidden = true; $("app").hidden = false;
   $("loaded").textContent = "· " + FILES.join(", ");
-  buildFilters(); renderProblems(); renderTiles(); applyFilters();
+  buildFilters(); renderProblems(); renderTiles(); applyFilters();   // filters first: the tiles read the Run filter
 }
 $("file").addEventListener("change", (e) => loadFiles(e.target.files));
 for (const ev of ["dragover", "dragenter"]) document.addEventListener(ev, (e) => { e.preventDefault(); $("drop").classList.add("over"); });
@@ -338,8 +362,12 @@ function stats(rs) {
 }
 function renderTiles() {
   const modes = [...new Set(RECORDS.map(r => r.mode))].sort((a, b) => (MODE_ORDER.indexOf(a) + 99 * (MODE_ORDER.indexOf(a) < 0)) - (MODE_ORDER.indexOf(b) + 99 * (MODE_ORDER.indexOf(b) < 0)));
-  $("tiles").replaceChildren(...modes.map(m => {
-    const s = stats(RECORDS.filter(r => r.mode === m));
+  const runs = [...new Set(RECORDS.map(r => r.run_id))].sort();
+  const pick = $("f-run").value;   // with several runs loaded: one row of tiles per run, never merged
+  $("tiles").replaceChildren(...runs.filter(run => !pick || run === pick).flatMap(run => [
+    runs.length > 1 ? el("h2", { class: "runhead", text: run }) : null,
+    ...modes.filter(m => RECORDS.some(r => r.run_id === run && r.mode === m)).map(m => {
+    const s = stats(RECORDS.filter(r => r.run_id === run && r.mode === m));
     const acc = s.scored ? s.correct / s.n : NaN;   // denominator = all records, as in score.py
     const stat = (v, l, sub) => el("div", { class: "stat" }, el("div", { class: "v", text: v }), el("div", { class: "l", text: l }), sub ? el("div", { class: "s", text: sub }) : null);
     const order = ["correct", "wrong", "no_answer", "truncated", "error", "unscored"].filter(o => s.oc[o]);
@@ -357,7 +385,7 @@ function renderTiles() {
       el("div", { class: "outbar", role: "img", "aria-label": order.map(o => `${OUTCOMES[o].label} ${s.oc[o]}`).join(", ") },
         order.map(o => el("span", { title: `${OUTCOMES[o].label}: ${s.oc[o]} (${pct(s.oc[o] / s.n)})`, style: `flex:${s.oc[o]};background:${OUTCOMES[o].color}` }))),
       el("div", { class: "legend" }, order.map(o => el("span", {}, badge(o), ` ${s.oc[o]}`))));
-  }));
+  })]));
 }
 function badge(o) {
   const d = OUTCOMES[o] || OUTCOMES.unscored;
@@ -370,6 +398,7 @@ function options(sel, values, allLabel = "All") {
 }
 function buildFilters() {
   const uniq = (k) => [...new Set(RECORDS.map(r => r[k]))].filter(v => v !== undefined).sort((a, b) => a > b ? 1 : -1);
+  options($("f-run"), uniq("run_id"));
   options($("f-mode"), uniq("mode"));
   options($("f-sample"), uniq("sample_idx"));
   options($("f-finish"), [...new Set(RECORDS.map(r => String(r.finish_reason)))].sort());
@@ -382,18 +411,19 @@ function buildFilters() {
     return c;
   }));
   for (const id of ["q", "f-mode", "f-sample", "f-finish", "f-rule"]) $(id).addEventListener("input", () => { page = 0; applyFilters(); });
+  $("f-run").addEventListener("input", () => { page = 0; renderTiles(); applyFilters(); });
   $("reset").onclick = () => {
-    $("q").value = ""; for (const id of ["f-mode", "f-sample", "f-finish", "f-rule"]) $(id).value = "";
-    document.querySelectorAll("#f-outcome .chip").forEach(c => c.setAttribute("aria-pressed", "true")); page = 0; applyFilters();
+    $("q").value = ""; for (const id of ["f-run", "f-mode", "f-sample", "f-finish", "f-rule"]) $(id).value = "";
+    document.querySelectorAll("#f-outcome .chip").forEach(c => c.setAttribute("aria-pressed", "true")); page = 0; renderTiles(); applyFilters();
   };
   readHash();
 }
 function applyFilters() {
   const q = $("q").value.trim().toLowerCase();
-  const mode = $("f-mode").value, sample = $("f-sample").value, fin = $("f-finish").value, rule = $("f-rule").value;
+  const run = $("f-run").value, mode = $("f-mode").value, sample = $("f-sample").value, fin = $("f-finish").value, rule = $("f-rule").value;
   const on = new Set([...document.querySelectorAll("#f-outcome .chip")].filter(c => c.getAttribute("aria-pressed") === "true").map(c => c.dataset.o));
   view = RECORDS.filter(r =>
-    (!q || String(r.qid).toLowerCase().includes(q)) && (!mode || r.mode === mode) &&
+    (!q || String(r.qid).toLowerCase().includes(q)) && (!run || r.run_id === run) && (!mode || r.mode === mode) &&
     (!sample || String(r.sample_idx) === sample) && (!fin || String(r.finish_reason) === fin) &&
     (!rule || r.extraction_rule === rule) && on.has(outcomeOf(r)));
   const val = (r) => { const v = sortKey === "_reason" ? reasonTok(r) : r[sortKey]; return v == null ? -Infinity : v; };
@@ -409,13 +439,13 @@ function applyFilters() {
 function writeHash() {
   const p = new URLSearchParams();
   if ($("q").value) p.set("q", $("q").value);
-  for (const [k, id] of [["mode", "f-mode"], ["sample", "f-sample"], ["finish", "f-finish"], ["rule", "f-rule"]]) if ($(id).value) p.set(k, $(id).value);
+  for (const [k, id] of [["run", "f-run"], ["mode", "f-mode"], ["sample", "f-sample"], ["finish", "f-finish"], ["rule", "f-rule"]]) if ($(id).value) p.set(k, $(id).value);
   history.replaceState(null, "", p.toString() ? "#" + p.toString() : location.pathname);
 }
 function readHash() {
   const p = new URLSearchParams(location.hash.slice(1));
   if (p.get("q")) $("q").value = p.get("q");
-  for (const [k, id] of [["mode", "f-mode"], ["sample", "f-sample"], ["finish", "f-finish"], ["rule", "f-rule"]]) if (p.get(k)) $(id).value = p.get(k);
+  for (const [k, id] of [["run", "f-run"], ["mode", "f-mode"], ["sample", "f-sample"], ["finish", "f-finish"], ["rule", "f-rule"]]) if (p.get(k)) $(id).value = p.get(k);
 }
 
 // ---------------------------------------------------------------- table
@@ -460,9 +490,9 @@ function splitOutput(r) {      // mirrors src/extract.split_output
   return { reasoning: "", visible: t, closed: null };
 }
 // Visible text with every answer field (rule v3) highlighted; the last one (what extract.py takes) emphasised.
-function highlighted(text) {
+function highlighted(text, r) {
   const pre = el("pre", { class: "text" });
-  const ms = answerFields(text);
+  const ms = answerMarks(text, r);
   let pos = 0;
   ms.forEach((m, i) => {
     const final = i === ms.length - 1;
@@ -491,10 +521,11 @@ function trajectory(r, compact) {
     const st = parts.closed === false ? "never closed: reasoning did not finish" : `${fmt(r[b.field])} tokens`;
     wrap.append(section(b.label, st, el("pre", { class: "text", text: parts.reasoning ?? "(no output)" }), !compact));
   }
-  const nAns = parts.visible ? answerFields(parts.visible).length : 0;
+  const nAns = parts.visible ? answerMarks(parts.visible, r).length : 0;
+  const ansNote = benchOf(r) && !BENCH_ANSWER[benchOf(r)] ? "scored by its checks (see score detail)" : `${nAns} answer field(s)`;
   wrap.append(section(b ? `Visible answer (after ${b.close})` : "Output (all visible)",
-    `${nAns} answer field(s)` + (!b && r.n_output_tokens != null ? ` · ${fmt(r.n_output_tokens)} tokens` : ""),
-    parts.visible == null ? el("pre", { class: "text", text: "(no output)" }) : parts.visible === "" ? el("pre", { class: "text muted", text: "(empty)" }) : highlighted(parts.visible), true));
+    ansNote + (!b && r.n_output_tokens != null ? ` · ${fmt(r.n_output_tokens)} tokens` : ""),
+    parts.visible == null ? el("pre", { class: "text", text: "(no output)" }) : parts.visible === "" ? el("pre", { class: "text muted", text: "(empty)" }) : highlighted(parts.visible, r), true));
   if (!compact) {
     wrap.append(section("Output token ids", `${(r.output_token_ids || []).length} ids`, () => el("pre", { class: "text", text: JSON.stringify(r.output_token_ids) }), false));
     wrap.append(section("Input token ids", `${(r.input_token_ids || []).length} ids`, () => el("pre", { class: "text", text: JSON.stringify(r.input_token_ids) }), false));
@@ -533,6 +564,7 @@ function metaGrid(r) {
   const sp = r.sampling_params ? Object.entries(r.sampling_params).map(([k, v]) => `${k}=${v}`).join(", ") : null;
   return el("div", { class: "meta" },
     item("gold / extracted", `${r.gold ?? "–"} / ${r.extracted_answer ?? "–"}`), item("extraction rule", r.extraction_rule),
+    ...(benchOf(r) ? [item("score detail", scoreDetail(r))] : []),
     item("lenient answer", "lenient_answer" in r ? `${r.lenient_answer ?? "none"}${r.lenient_detail?.kind ? " (" + r.lenient_detail.kind + ")" : ""} · ${r.lenient_correct ? "correct" : "not correct"}` : null),
     item("finish reason", r.finish_reason), item("output / think / analysis tokens", `${fmt(r.n_output_tokens)} / ${fmt(r.n_think_tokens)} / ${fmt(r.n_analysis_tokens)}`),
     item("input tokens", fmt(r.n_input_tokens)), item("wall time", r.wall_time_s == null ? null : fmt(r.wall_time_s, 2) + " s"),
