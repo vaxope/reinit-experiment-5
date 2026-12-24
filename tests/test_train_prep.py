@@ -9,9 +9,11 @@ import hashlib
 
 from src import prompts
 from src.train_args import load_train_config
-from src.train_prep import SAMPLE_IDX, build, check_with_tokenizer, make_record
+from src.train_prep import SAMPLE_IDX, build, check_with_tokenizer, extra_record, interleave, make_record
 
-CFG = load_train_config()
+FULL = load_train_config()
+CFG = copy.deepcopy(FULL)
+CFG["data"]["mix"] = {"supergpqa": 1}   # the SuperGPQA-only build; the mix has its own tests below
 
 
 def q(i, domain="Physics"):
@@ -93,3 +95,53 @@ def test_tokenizer_checks_pass_and_each_guard_fires():
     assert _raises(FakeTok("other template"), cfg, rows, rec)                 # wrong tokenizer
     assert _raises(FakeTok("T", official_extra="x"), cfg, rows, rec)          # parity broken
     assert _raises(FakeTok("T", n_tokens=CFG["rollout"]["max_prompt_len"] + 1), cfg, rows, rec)  # too long
+
+
+def x(i, ds="dapo_math"):
+    """A synthetic src/train_extra.py question."""
+    if ds == "dapo_math":
+        return {"qid": f"dapo_{i}", "dataset": ds, "prompt": "aime", "benchmark": "aime",
+                "fields": {"question": f"Synthetic problem {i}?"}, "gold": str(i), "check": None}
+    return {"qid": f"rlvr_ifeval_{i}", "dataset": ds, "prompt": "ifeval", "benchmark": "rlvr_ifeval",
+            "fields": {"question": f"Synthetic request {i}."}, "gold": None,
+            "check": {"func_name": "validate_lowercase"}}
+
+
+def test_interleave_keeps_everything_in_equal_turns_and_is_deterministic():
+    sets = {"a": list(range(5)), "b": list(range(10, 13)), "c": list(range(20, 24))}
+    out = interleave(sets, {"a": 1, "b": 1, "c": 1}, "seed")
+    assert sorted(out) == sorted(sum(sets.values(), []))                  # nothing dropped or repeated
+    kinds = ["a" if v < 10 else "b" if v < 20 else "c" for v in out]
+    assert kinds[:9] == ["a", "b", "c"] * 3                                # equal thirds while all last
+    assert out == interleave(sets, {"a": 1, "b": 1, "c": 1}, "seed") != interleave(sets, {"a": 1, "b": 1, "c": 1}, "s2")
+    two = interleave({"a": list(range(30)), "b": list(range(100, 130))}, {"a": 2, "b": 1}, "s")
+    assert sum(v < 100 for v in two[:30]) == 20                            # weights 2:1 in any stretch
+
+
+def test_mixed_build_poses_each_set_in_its_reinit_prompt():
+    rows = {"train": [q(1), q(2)], "val": [q(3)]}
+    rec = build(FULL, rows, {"dapo_math": [x(1), x(2)], "rlvr_ifeval": [x(1, "rlvr_ifeval")]})
+    assert [r["metadata"]["dataset"] for r in rec["train"][:3]] == ["supergpqa", "dapo_math", "rlvr_ifeval"]
+    assert [r["metadata"]["dataset"] for r in rec["val"]] == ["supergpqa"]      # validation: SuperGPQA only
+    m = extra_record(x(7), "reinit")
+    assert m["text"].endswith("<analysis>\n") and "Synthetic problem 7?" in m["text"] and "\\boxed" in m["text"]
+    assert m["label"] == "7" and m["metadata"]["benchmark"] == "aime" and m["metadata"]["fields"]["question"]
+    assert extra_record(x(1, "rlvr_ifeval"), "reinit")["metadata"]["check"] == {"func_name": "validate_lowercase"}
+    try:
+        build(FULL, rows, {"dapo_math": [x(1)]})                             # a mix set is missing
+    except ValueError:
+        return
+    raise AssertionError("expected the mix check to fire")
+
+
+def test_long_math_or_if_prompts_are_listed_not_fatal():
+    rows = {"train": [q(1)], "val": [q(3)]}
+    cfg = _cfg_with_template("T")
+    cfg["data"]["mix"] = FULL["data"]["mix"]
+    rec = build(cfg, rows, {"dapo_math": [x(1)], "rlvr_ifeval": [x(1, "rlvr_ifeval")]})
+
+    class Tok(FakeTok):
+        def __call__(self, text, add_special_tokens):
+            return {"input_ids": [0] * (99999 if "Synthetic problem" in text else 10)}
+    rep = check_with_tokenizer(Tok("T"), cfg, rows, rec)
+    assert rep["too_long"] == ["dapo_1"] and rep["n_parity_checked"] == 4

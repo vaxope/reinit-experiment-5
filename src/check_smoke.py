@@ -4,7 +4,7 @@ Purpose : the smoke run (scripts/deltaai/smoke_train.sh) runs real slime trainin
           (2). train.py exiting with status 0 is not enough: it must also have produced what the
           long run relies on. This check reads the answers src/reward.py logged and requires:
             1. every training step 1..steps logged, each with the full batch. Without dynamic
-               sampling: exactly [rollout] global_batch_size answers (256) in rollout_batch_size
+               sampling: exactly rollout_batch_size x n_samples_per_prompt answers (256) in rollout_batch_size
                groups (8) of n_samples_per_prompt (32). With DAPO dynamic sampling ([algorithm],
                2026-11-24) slime generates MORE and drops groups whose rewards are all equal, and
                the log has every answer that was scored (dropped groups too, and groups cut short
@@ -73,7 +73,8 @@ def check(rollout_dir: Path, cfg: dict) -> list[tuple[bool, str]]:
     """cfg = the REAL config; the smoke changes are applied here. Returns (ok, message) per check."""
     sc = smoke_config(cfg)
     steps, n_val = sc["run"]["num_steps"], cfg["smoke"]["eval_questions"]
-    batch, k = sc["rollout"]["global_batch_size"], sc["rollout"]["n_samples_per_prompt"]
+    k = sc["rollout"]["n_samples_per_prompt"]
+    batch = sc["rollout"]["rollout_batch_size"] * k   # answers per step (split over updates_per_step updates)
     n_groups = sc["rollout"]["rollout_batch_size"]
     dynamic = cfg["algorithm"]["dynamic_sampling"]
     recs = read_records(rollout_dir, EXTRA + REWARD_PARTS)

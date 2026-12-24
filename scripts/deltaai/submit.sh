@@ -96,7 +96,9 @@ preflight_slime() {
   [ "$bad" = 0 ] || return 1
   ctl="$(toml_get control_config)"; out="$(toml_get output_dir)"; repo="$(toml_get hf_repo)"; rev="$(toml_get revision)"
   snap="$HF_HOME/hub/models--${repo//\//--}/snapshots/$rev"
-  for f in "$ctl" "$out/train.jsonl" "$out/val.jsonl" data/gpqa_diamond.jsonl "$snap/config.json" "$SGLANG_SIF"; do
+  # the reward's instruction checks import langdetect from deps; the evaluation asks [job] eval_benchmarks
+  for f in "$ctl" "$out/train.jsonl" "$out/val.jsonl" data/gpqa_diamond.jsonl "$snap/config.json" "$SGLANG_SIF" \
+      data/benchmarks/deps/langdetect/__init__.py $(for b in $(toml_get eval_benchmarks); do echo "data/benchmarks/$b.jsonl"; done); do
     if [ -f "$f" ]; then echo "preflight: ok      $f"; else echo "preflight: MISSING $f"; bad=1; fi
   done
   [ "$bad" = 0 ] || { echo "preflight: control config -> write it; data -> src.train_data + src.train_prep and copy;"

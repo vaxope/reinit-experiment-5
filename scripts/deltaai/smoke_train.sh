@@ -16,7 +16,7 @@
 #   2. slime train.py with those flags through train_inside.sh, exactly as the long job runs it
 #      (private Ray, our reward and hooks); no time budget;
 #   3. src/check_smoke.py: both steps logged with the full batch (with dynamic sampling: at least
-#      16 complete groups of 8 with a learning signal), step 2 generated with the updated weights
+#      rollout_batch_size complete groups of n_samples_per_prompt with a learning signal), step 2 generated with the updated weights
 #      (weight push), validation before and after, rewards = correctness + overlong penalty; it
 #      prints each step's time and answer lengths;
 #   4. src/pick_checkpoint.py --smoke picks the saved step-2 checkpoint, which is converted to

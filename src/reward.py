@@ -5,7 +5,10 @@ Purpose : score one generated answer exactly as evaluation scores it, and record
                                               gold letter AND the answer was not cut off;
                      [reward] incorrect (0.0) otherwise: wrong letter, no answer, <analysis>
                                               never closed, or cut off at the response limit.
-          No format reward and no partial credit (user, 2026-11-15). The lenient reading
+          No partial credit (user, 2026-11-15). Format rule ([reward] format_rule, user 2026-12-23):
+          "single_analysis_block" = in reinit mode an answer is correct only if it closes </analysis>
+          exactly once and writes no further <analysis>; otherwise it gets the incorrect reward
+          (logged as format_ok = false). The evaluation keeps the control's rules. The lenient reading
           (any_answer_lenient_v1) is recorded beside it as a diagnostic, never rewarded.
           DAPO overlong shaping ([overlong], added 2026-11-24; slime has no flag for it): with
           mode "soft_punish", a length penalty is ADDED to that correctness reward:
@@ -128,6 +131,16 @@ def score_benchmark(response: str, meta: dict, mode: str, truncated: bool, cfg: 
     }
 
 
+def format_ok(response: str, mode: str, rule: str) -> bool:
+    """[reward] format_rule. The prompt prefix opens <analysis>, so the response itself must contain
+    exactly one </analysis> and no <analysis>. Pure."""
+    if rule == "none" or mode != "reinit":
+        return True
+    if rule != "single_analysis_block":
+        raise ValueError(f"[reward] format_rule {rule!r} unknown")
+    return response.count("</analysis>") == 1 and "<analysis>" not in response
+
+
 def log_record(sample, result: dict, mode: str) -> dict:
     meta = sample.metadata if isinstance(getattr(sample, "metadata", None), dict) else {}
     n = int(getattr(sample, "response_length", 0) or 0)
@@ -136,6 +149,7 @@ def log_record(sample, result: dict, mode: str) -> dict:
         "time": time.time(), "rollout_id": getattr(sample, "rollout_id", None),
         "index": getattr(sample, "index", None), "group_index": getattr(sample, "group_index", None),
         "split": meta.get("_split", "train"), "qid": meta.get("qid"), "prompt_mode": mode,
+        "dataset": meta.get("dataset", "supergpqa"),
         "gold": sample.label, "status": status_name(sample), "n_output_tokens": n,
         "output_text": sample.response, "output_token_ids": tokens[-n:] if n else [],
         "weight_versions": list(getattr(sample, "weight_versions", None) or []),
@@ -165,6 +179,10 @@ async def reward_one(sample) -> float:
         result = await asyncio.to_thread(score_benchmark, sample.response or "", meta, mode, truncated, cfg, n_tokens)
     else:
         result = score(sample.response or "", sample.label, mode, truncated, cfg, n_tokens)
+    result["format_ok"] = format_ok(sample.response or "", mode, cfg["reward"]["format_rule"])
+    if result["correct"] and not result["format_ok"]:   # right answer, broken format: not rewarded
+        result.update(correct=False, correctness_reward=cfg["reward"]["incorrect"],
+                      reward=cfg["reward"]["incorrect"] + result["overlong_penalty"])
     write_log(log_record(sample, result, mode))
     # Correctness for the DAPO dynamic-sampling filter (src/dapo_filters.py), on the Sample object
     # itself: the filter must decide on right/wrong, not on the reward (which has the overlong

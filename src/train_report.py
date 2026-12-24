@@ -33,7 +33,8 @@ from src.compare_runs import percentile
 from src.pick_checkpoint import build_table, read_records, updates_done
 from src.train_args import DEFAULT_TRAIN_CONFIG, load_train_config
 
-EXTRA = ("group_index", "reward", "extracted_answer", "analysis_closed")
+EXTRA = ("group_index", "reward", "extracted_answer", "analysis_closed", "dataset", "format_ok")
+WINDOW = 20   # steps per row of the per-dataset table
 
 
 def training_steps(recs: list[dict], batch: int) -> dict[int, list[dict]]:
@@ -77,10 +78,19 @@ def step_stats(rs: list[dict], group_size: int) -> dict:
 def report(rollout_dir: Path, cfg: dict) -> dict:
     recs = read_records(rollout_dir, EXTRA)
     k = cfg["rollout"]["n_samples_per_prompt"]
-    batch = cfg["rollout"]["global_batch_size"]
-    steps = {s: step_stats(rs, k) for s, rs in sorted(training_steps(recs, batch).items())}
+    batch = cfg["rollout"]["rollout_batch_size"] * k    # answers trained on per step (all its updates)
+    by_step = training_steps(recs, batch)
+    steps = {s: step_stats(rs, k) for s, rs in sorted(by_step.items())}
+    # per training set and window of WINDOW steps: does each set get shorter / more accurate?
+    windows = defaultdict(list)
+    for s, rs in by_step.items():
+        for r in rs:
+            windows[(r.get("dataset") or "supergpqa", (s - 1) // WINDOW)].append(r)
+    by_dataset = {f"{d} steps {w * WINDOW + 1}-{(w + 1) * WINDOW}": {
+        **step_stats(rs, k), "format_ok": sum(r.get("format_ok") is not False for r in rs) / len(rs)}
+        for (d, w), rs in sorted(windows.items())}
     val = build_table(recs, cfg) if any(r["split"] == "eval" for r in recs) else []
-    return {"group_size": k, "batch": batch, "train": steps, "validation": val}
+    return {"group_size": k, "batch": batch, "train": steps, "by_dataset": by_dataset, "validation": val}
 
 
 def markdown(rep: dict, every: int) -> str:
@@ -99,6 +109,14 @@ def markdown(rep: dict, every: int) -> str:
                    f"{100 * r['format_gap']:+.1f} pp | {r['groups_no_signal']}/{r['n_groups']} | "
                    f"{pct(r['answer_found'])} | {pct(r['analysis_closed'])} | {pct(r['truncation_rate'])} | "
                    f"{r['tokens_median']:,.0f} | {r['tokens_p90']:,.0f} |")
+    if rep.get("by_dataset"):
+        out += ["", f"**By training set** (every answer sampled, per {WINDOW} steps).", "",
+                "| Set, steps | Answers | Accuracy | Format ok | Groups with no signal | Truncated | Median tokens | p90 tokens |",
+                "|---|---|---|---|---|---|---|---|"]
+        for name, r in rep["by_dataset"].items():
+            out.append(f"| {name} | {r['n']} | {pct(r['accuracy'])} | {pct(r['format_ok'])} | "
+                       f"{r['groups_no_signal']}/{r['n_groups']} | {pct(r['truncation_rate'])} | "
+                       f"{r['tokens_median']:,.0f} | {r['tokens_p90']:,.0f} |")
     if rep["validation"]:
         out += ["", "**Validation** (held-out SuperGPQA, 1 answer per question; never GPQA).", "",
                 "| After step | Checkpoint | Answers | Accuracy (v3) | Accuracy (lenient) | Truncated | Median tokens |",

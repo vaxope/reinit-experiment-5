@@ -28,15 +28,22 @@
 # v3 (2026-12-19; v2 was never run, renamed when the prompts changed again) = v1 with presence_penalty 0.0 instead of 1.5
 # ([sampling]), the rewritten prompts, the 8,192-token cap with the penalty from 2,048 tokens
 # ([rollout], [overlong]) and 8 questions x 32 answers per step ([rollout]).
-name = "train_reinit_4b_dapo_v3"
+# v4 (2026-12-23, user): v3 never ran; v4 = v3 trained on three sets (SuperGPQA + DAPO-Math-17K +
+# RLVR-IFeval in equal thirds, [data] mix), 4 optimizer updates per step ([rollout] updates_per_step),
+# the one-</analysis> format rule ([reward] format_rule), 100 steps with saves every 20, and the
+# final evaluation on all five benchmarks ([job] eval_benchmarks).
+name = "train_reinit_4b_dapo_v4"
 # Megatron's global seed | 1234 | slime default (`--seed`), as Experiment-3.
 seed = 1234
-# Steps to run (`--num-rollout`): one step = one batch of rollouts + one optimizer update.
+# Steps to run (`--num-rollout`): one step = one batch of rollouts, one weight push, and
+# [rollout] updates_per_step optimizer updates.
 # 40 | user, 2026-12-01 (was 100, Experiment-3): with saves every 10 steps, 40 steps = 4 saves
 # (~240 GB of disk_budget_gb); about as many steps as fit the ~17-21 h of training before the
 # Thursday deadline anyway (the time budget, [job], stops it earlier if steps are slow).
 # The smoke test uses [smoke] steps instead.
-num_steps = 40
+# 100 | user, 2026-12-23 (was 40): the job's time budget ([job]) stops training earlier if steps are
+# slow, keeping the checkpoints saved so far; 100 / 20 = 5 saves (~300 GB of disk_budget_gb).
+num_steps = 100
 # The control run this training is compared with: its config must have the same model, revision,
 # chat template, sampling, answer rule and SGLang kernels (src/train_args.check_against_control).
 # configs/control.toml = the 4B control since 2026-11-27 (user: the 2B record need not be kept;
@@ -103,7 +110,13 @@ prompt_mode = "reinit"
 shuffle_salt = "supergpqa-train-v1"
 # Where src/train_prep.py writes slime's input files (gitignored data/). A new folder for the 4B
 # (different chat template, so the parity check is redone).
-output_dir = "data/train/supergpqa_pcb_v1/slime_reinit_4b"
+output_dir = "data/train/mix_v1/slime_reinit_4b"
+# Training sets and their weights in the file (src/train_prep.py interleaves them; every question of
+# every set is kept) | equal thirds | user, 2026-12-23. supergpqa = source_dir; the others are built
+# by src/train_extra.py (configs/train_extra.toml). {supergpqa = 1} alone = the SuperGPQA-only run.
+# Validation is SuperGPQA only, whatever the mix. Equal thirds hold while all three last: the first
+# 16,299 lines (3 x 5,433); 100 steps read at most a few thousand (16 questions per sampling round).
+mix = { supergpqa = 1, dapo_math = 1, rlvr_ifeval = 1 }
 # Keys inside those files (--input-key / --label-key / --metadata-key).
 input_key = "text"
 label_key = "label"
@@ -116,6 +129,12 @@ rule = "last_answer_field_v3"
 # is a DAPO value; 1 / 0 kept, DECIDED (user, 2026-11-27: keep the placeholders as final).
 correct = 1.0
 incorrect = 0.0
+# Format rule (user, 2026-12-23): in reinit mode an answer counts as correct only if the output
+# closes </analysis> exactly once and never writes another <analysis> (the prompt prefix opens it).
+# Why: in control_4b_v3, reinit wrote a second </analysis> and repeated its answer in 410 of 541
+# IFEval answers, and GPQA answers that reopened <analysis> were right 42% of the time against 71%.
+# Training reward only: the evaluation keeps the control's rules. "none" = off.
+format_rule = "single_analysis_block"
 
 [overlong]
 # DAPO's overlong reward shaping ("soft overlong punishment"), added in src/reward.py because
@@ -153,8 +172,15 @@ n_samples_per_prompt = 32
 # Questions per step | 8 | 2026-12-19 (was 16). With dynamic sampling, the 8 groups KEPT (some answers
 # right, some wrong). 4 would keep the old 128-answer batch, but with very few questions per update.
 rollout_batch_size = 8
-# Answers per optimizer update | 8 x 32 = 256 (was 128) | one update per step (checked).
-global_batch_size = 256
+# Answers per optimizer update | 64 = 8 x 32 / updates_per_step (was 256, one update per step).
+global_batch_size = 64
+# Optimizer updates per step | 4 | user, 2026-12-23 (was 1): the 256 answers of a step are split into
+# 4 updates of 64. With 1 update the policy ratio is exactly 1, so DAPO's clip (eps_clip/eps_clip_high)
+# never acts; with 4, updates 2-4 are clipped against the log-probs from before update 1 (slime keeps
+# the first log-probs, loss.py _maybe_capture_log_probs). The same generation buys 4x the updates.
+# Must equal rollout_batch_size x n_samples_per_prompt / global_batch_size (checked); slime flag
+# --num-steps-per-rollout.
+updates_per_step = 4
 # Longest answer | 8,192 tokens | user, 2026-12-19 (was 32,768): control reinit answers averaged
 # 3,000-4,000 tokens, so 8,192 leaves room early in training. The GPQA evaluation keeps its 81,920 cap.
 max_response_len = 8192
@@ -167,7 +193,9 @@ max_response_len = 8192
 # prompt exceeds this.
 max_prompt_len = 2560
 # Shuffle question order each epoch, with this seed | slime default 42.
-shuffle = true
+# false (user, 2026-12-23): src/train_prep.py writes the three sets interleaved, each shuffled with a
+# fixed seed; slime's own shuffle would undo the interleaving. shuffle_seed is then unused by slime.
+shuffle = false
 shuffle_seed = 42
 
 [algorithm]
@@ -232,19 +260,20 @@ clip_grad = 1.0
 [eval]
 # Validation on the held-out SuperGPQA slice (300 questions; GPQA is never used here) | Experiment-3.
 # Works in-loop because training is synchronous ([hardware] rollout_mode).
-# Every 10 steps | user, 2026-12-01 (was 25 from 2026-11-24; 10 in Experiment-3) | must equal
-# [checkpoint] save_interval (src/pick_checkpoint.py): validation passes at steps 0/10/20/30/40.
-interval = 10
+# Every 20 steps | user, 2026-12-23 (was 10 from 2026-12-01, 25 before) | must equal
+# [checkpoint] save_interval (src/pick_checkpoint.py): validation passes at steps 0/20/40/60/80/100.
+interval = 20
 n_samples_per_prompt = 1
 max_response_len = 8192   # must equal [rollout] max_response_len (checked)
 name = "supergpqa_val"
 
 [checkpoint]
-# Save every 10 steps | user, 2026-12-01 (was 25 from 2026-11-24): step time is unmeasured, and at
+# Save every 20 steps | user, 2026-12-23 (10 from 2026-12-01, 25 from 2026-11-24): step time is unmeasured, and at
 # 25 a step slower than ~45 min would leave the time-limited job with NO checkpoint to evaluate.
 # The quota: /projects/bgss holds 500 GB in total, a 4B save with optimizer state is ~56-60 GB, so
-# at most ~6 saves; 40 steps / 10 = 4 saves (~240 GB). Must equal [eval] interval.
-save_interval = 10
+# at most ~6 saves; 100 steps / 20 = 5 saves (~300 GB; user 2026-12-23, was 40 / 10). Must equal [eval] interval.
+# A time-limited job saves its first checkpoint at step 20, so steps must take < ~1 h each.
+save_interval = 20
 # Size of one save, GB | 60 | ESTIMATE (4.2B params x (2 bf16 weights + 4 fp32 master + 8 fp32
 # Adam) = 59 GB) | the smoke run prints the measured size of its step-2 save next to this value.
 est_save_gb = 60
@@ -361,7 +390,12 @@ eval_after_training = true
 # for 28.5 M output tokens; the 4B is slower per token but runs on 4 copies ([server] dp_size), and
 # the longest single answer (81,920 tokens) sets a floor. 150 leaves about 2x margin; an evaluation
 # cut by the time limit resumes when eval_trained.sbatch is resubmitted.
-eval_reserve_min = 150
+# 180 (2026-12-23, was 150): the evaluation now asks all five benchmarks; control_4b_v3 took 92 min.
+eval_reserve_min = 180
+# Benchmarks the trained model is asked after GPQA, in the same job (eval_trained.sbatch), exactly as
+# the control's full run | all four | user, 2026-12-23. "" = GPQA only. AA-LCR is judged afterwards on
+# the PC (src/judge_lcr.py), as for the control.
+eval_benchmarks = "aime ifeval livecodebench aa_lcr"
 # Do not start training with less than this many minutes of budget | 30 | Experiment-3: less is
 # not worth the start-up (Ray + SGLang + Megatron load ~5-10 min) and one checkpoint interval.
 min_train_min = 30

@@ -9,6 +9,8 @@ Rules   : only the visible text counts (after </think> or </analysis>; never clo
             ifeval         every instruction followed, official strict check
                            lenient: the official loose check
             livecodebench  the last ``` code block passes every test (src/lcb_exec.py)
+            rlvr_ifeval    (training only, RLVR-IFeval questions) open-instruct's own check of the one
+                           constraint, src/third_party/open_instruct; an error in a check = not followed
             aa_lcr         equal to the official answer after normalisation, else the verdict of the
                            official LLM equality-checker prompt (src/judge_lcr.py). Without a verdict
                            the answer is "unjudged": reported, and NOT counted as correct.
@@ -82,6 +84,27 @@ def _ifeval_registry() -> dict:
     return INSTRUCTION_DICT
 
 
+@functools.lru_cache(maxsize=1)
+def _rlvr_functions() -> dict:
+    """open-instruct's checks (IF_FUNCTIONS_MAP); langdetect from the same pinned deps_dir as IFEval's."""
+    deps = REPO_ROOT / benchmarks.load_config()["general"]["deps_dir"]
+    if str(deps) not in sys.path:
+        sys.path.insert(0, str(deps))
+    from src.third_party.open_instruct.if_functions import IF_FUNCTIONS_MAP
+    return IF_FUNCTIONS_MAP
+
+
+def rlvr_follow(check: dict, response: str) -> bool:
+    """open-instruct's IFEvalVerifier: IF_FUNCTIONS_MAP[func_name](response, **the arguments that are set).
+    A check that raises (e.g. json on odd text) counts as not followed, never as a crash of training."""
+    args = {k: v for k, v in check.items() if k != "func_name" and v is not None}
+    fn = _rlvr_functions()[check["func_name"]]   # outside the try: a missing package or check stops the run
+    try:
+        return bool(fn(response, **args))
+    except Exception:
+        return False
+
+
 def ifeval_follow(prompt: str, check: dict, response: str) -> tuple[list[bool], list[bool]]:
     """(strict, loose) per instruction: official evaluation_lib.test_instruction_following_*."""
     lines = response.split("\n")
@@ -130,6 +153,11 @@ def grade(benchmark: str, item: dict, output_text: str | None, mode: str,
             out.update(correct=all(strict), lenient_correct=all(loose),
                        detail={"instructions": item["check"]["instruction_id_list"], "followed": strict,
                                "followed_loose": loose})
+    elif benchmark == "rlvr_ifeval":
+        answered = bool(visible)
+        if answered:
+            ok = rlvr_follow(item["check"], visible)
+            out.update(correct=ok, lenient_correct=ok, detail={"func_name": item["check"]["func_name"]})
     elif benchmark == "livecodebench":
         code = extract_code(visible)
         answered = bool(code)

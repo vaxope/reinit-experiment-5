@@ -123,7 +123,7 @@ def _built_data(**manifest_changes):
     for split in ("train", "val"):
         (d / f"{split}.jsonl").write_text(json.dumps({"text": "x", "label": "A"}) + "\n")
     man = {"prompt_hash": prompts.PROMPT_HASH, "prompt_mode": CFG["data"]["prompt_mode"],
-           "shuffle_salt": CFG["data"]["shuffle_salt"],
+           "shuffle_salt": CFG["data"]["shuffle_salt"], "mix": CFG["data"]["mix"],
            "checks": {"prompt_tokens_max": 1000, "max_prompt_len": CFG["rollout"]["max_prompt_len"]},
            "outputs_sha256": {s: sha256_file(d / f"{s}.jsonl") for s in ("train", "val")}}
     man.update(manifest_changes)
@@ -162,7 +162,8 @@ def test_previous_experiment_values_are_kept():
     later user changes are dated below (group size, batch and answer cap: 2026-12-19)."""
     f = build_args(CFG, PATHS)
     expected = {
-        "--n-samples-per-prompt": "32", "--rollout-batch-size": "8", "--global-batch-size": "256",
+        "--n-samples-per-prompt": "32", "--rollout-batch-size": "8", "--global-batch-size": "64",
+        "--num-steps-per-rollout": "4",   # 4 updates of 64 answers per step (user, 2026-12-23)
         "--rollout-max-response-len": "8192", "--eval-max-response-len": "8192",
         "--rollout-max-prompt-len": "2560",   # raised from 2,304 for the prompts of 2026-12-19
         "--optimizer": "adam", "--lr": "1e-06", "--lr-decay-style": "constant", "--lr-warmup-iters": "0",
@@ -171,13 +172,14 @@ def test_previous_experiment_values_are_kept():
         "--rollout-temperature": "1.0", "--rollout-top-p": "0.95", "--rollout-top-k": "20",
         "--eval-temperature": "1.0", "--eval-top-p": "0.95", "--eval-top-k": "20",
         "--attention-dropout": "0.0", "--hidden-dropout": "0.0", "--seed": "1234",
-        # every 10 steps over 40 steps (user, 2026-12-01: a checkpoint must exist before the time limit)
-        "--save-interval": "10", "--eval-interval": "10", "--num-rollout": "40",
+        # every 20 steps over 100 steps (user, 2026-12-23; was 10 over 40)
+        "--save-interval": "20", "--eval-interval": "20", "--num-rollout": "100",
         "--max-tokens-per-gpu": "36864", "--log-probs-chunk-size": "1024", "--sglang-mem-fraction-static": "0.7",
     }
     for flag, want in expected.items():
         assert value(f, flag) == want, (flag, value(f, flag), want)
-    for switch in ("--rollout-shuffle", "--use-dynamic-batch-size", "--accumulate-allreduce-grads-in-fp32",
+    assert "--rollout-shuffle" not in f   # the mixed file is read in order (user, 2026-12-23)
+    for switch in ("--use-dynamic-batch-size", "--accumulate-allreduce-grads-in-fp32",
                    "--attention-softmax-in-fp32", "--no-gradient-accumulation-fusion"):
         assert switch in f, switch
 
@@ -325,10 +327,10 @@ def test_one_full_sequence_must_fit_a_micro_batch():
 
 
 def test_checkpoints_fit_the_disk_budget():
-    assert disk_estimate_gb(CFG) == 4 * CFG["checkpoint"]["est_save_gb"] <= CFG["checkpoint"]["disk_budget_gb"]
-    assert raises(check_hardware, changed("checkpoint", save_interval=5))    # 8 saves: ~480 GB
-    assert raises(check_hardware, changed("run", num_steps=100))             # 10 saves: ~600 GB
-    odd = changed("checkpoint", save_interval=12)                             # 12, 24, 36 + the last step
+    assert disk_estimate_gb(CFG) == 5 * CFG["checkpoint"]["est_save_gb"] <= CFG["checkpoint"]["disk_budget_gb"]
+    assert raises(check_hardware, changed("checkpoint", save_interval=10))   # 10 saves: ~600 GB
+    assert raises(check_hardware, changed("run", num_steps=200))             # 10 saves: ~600 GB
+    odd = changed("checkpoint", save_interval=30)                             # 30, 60, 90 + the last step
     assert disk_estimate_gb(odd) == 4 * CFG["checkpoint"]["est_save_gb"]
 
 
@@ -426,9 +428,9 @@ def test_training_job_checks_flags_and_evaluates_with_the_training_control_confi
     check = train[train.rindex("\nS env", 0, cmd):cmd]
     assert f"CUDA_DEVICE_MAX_CONNECTIONS={inside.group(1)}" in check
     assert cmd < train.index("bash scripts/deltaai/train_inside.sh")   # checked before training
-    both_text = (d / "setup_and_train.sbatch").read_text()
+    both_text = (d / "setup_and_train.sbatch").read_text() + (d / "eval_trained.sbatch").read_text()
     for key in REQUIRED["job"]:
-        assert f"job {key}" in train + both_text, key   # every [job] value is read by one of the two jobs
+        assert f"job {key}" in train + both_text, key   # every [job] value is read by one of the jobs
     # a resumed run must have the flags and data it started with (run_identity.txt), checked before training
     ident = train.index('ID_FILE="$RUN_DIR/run_identity.txt"')
     assert train.index("--out \"$FLAGS_FILE\"") < ident < train.index("bash scripts/deltaai/train_inside.sh")
@@ -488,7 +490,7 @@ def test_norm_epsilon_is_checked_under_megatrons_attribute_name():
 def test_smoke_config_changes_only_steps_and_intervals():
     sc = smoke_config(CFG)
     n = CFG["smoke"]["steps"]
-    assert n >= 2 and CFG["run"]["num_steps"] == 40             # the real config is not modified
+    assert n >= 2 and CFG["run"]["num_steps"] == 100            # the real config is not modified
     real, smoke = build_args(CFG, PATHS), build_args(sc, dict(PATHS, eval_data="E16.jsonl"))
     assert len(real) == len(smoke)
     flag_of = lambda i: next(real[j] for j in range(i, -1, -1) if real[j].startswith("--"))   # noqa: E731
@@ -644,3 +646,19 @@ def test_control_run_must_have_used_todays_prompts():
             assert "prompt hash" in str(e)
         else:
             raise AssertionError("expected ValueError")
+
+
+def test_updates_per_step_mix_and_format_rule_are_checked():
+    """User, 2026-12-23: 4 updates per step, three sets read in order, the one-</analysis> rule."""
+    check_algorithm(CFG)
+    assert raises(check_algorithm, changed("rollout", updates_per_step=3))       # 256 answers not / 3 into 64
+    assert raises(check_algorithm, changed("rollout", global_batch_size=256))    # 256 x 4 != 256
+    check_algorithm(changed("rollout", global_batch_size=256, updates_per_step=1))
+    assert raises(check_algorithm, changed("rollout", shuffle=True))             # would undo the interleaving
+    assert raises(check_algorithm, changed("reward", format_rule="strict"))
+    assert raises(check_algorithm, changed("data", mix={"dapo_math": 1}))        # SuperGPQA must stay in
+    assert raises(check_algorithm, changed("data", mix={"supergpqa": 1, "code": 1}))
+    check_algorithm(changed("data", mix={"supergpqa": 1}))                        # the SuperGPQA-only fallback
+    assert raises(check_algorithm, changed("job", eval_benchmarks="aime gpqa"))
+    assert raises(train_args.check_data, CFG, _built_data(mix={"supergpqa": 1}))  # built with another mix
+    assert raises(train_args.check_data, CFG, _built_data(benchmark_prompt_hashes={"aime": "0" * 16}))

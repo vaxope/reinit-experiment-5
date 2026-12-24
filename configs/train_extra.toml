@@ -1,0 +1,54 @@
+# configs/train_extra.toml: the two training sets beside SuperGPQA (user, 2026-12-23): DAPO-Math-17K
+# (math) and RLVR-IFeval (instruction following). Read by src/train_extra.py, which writes one
+# question file per set; src/train_prep.py then poses them in the reinit format and mixes them with
+# SuperGPQA ([data] mix in configs/train_reinit.toml).
+#
+# Each value: meaning | value | source | reason. A change after training has started = a new data
+# version (bump out_dir), so results stay traceable.
+
+[general]
+# Where the downloaded source files are kept (gitignored data/).
+raw_dir = "data/train_raw"
+# Drop a training question that shares a run of this many consecutive normalised words with a test
+# question | 13 | the same rule as the SuperGPQA build against GPQA (configs/train_data.toml).
+ngram_drop = 13
+
+[dapo_math]
+# BytedTsinghua-SIA/DAPO-Math-17k | Apache 2.0 | the DAPO paper's training set. The file holds each
+# of its 17,398 problems 100 to 400 times (1,791,700 rows; checked 2026-12-23), so it is deduplicated.
+hf_repo = "BytedTsinghua-SIA/DAPO-Math-17k"
+hf_revision = "65877096c24ffa7abc4e4fa5edb95cf3413a5674"   # dataset_info sha, 2026-12-23
+hf_file = "data/dapo-math-17k.parquet"
+file_sha256 = "534375d6bb8630d22ab46a56e11f2ffec1d288d8f7d04099bc82d68948705941"   # = the LFS hash HF publishes
+local_name = "dapo-math-17k.parquet"
+# The prompt it is posed with (src/benchmark_prompts.py) and the scorer of its answers
+# (src/benchmark_score.py): AIME's, whose prompt says "an integer from 0 to 999" and whose rule reads
+# the last \boxed{} integer. So only problems whose answer is 0-999 are kept (14,674 of 17,398).
+prompt = "aime"
+grader = "aime"
+# DAPO's own instruction around each problem, removed (the reinit prompt gives its own); a row
+# without exactly this wrapper is refused, so a changed file cannot slip through half-cleaned.
+strip_prefix = "Solve the following math problem step by step. The last line of your response should be of the form Answer: $Answer (without quotes) where $Answer is the answer to the problem.\n\n"
+strip_suffix = "\n\nRemember to put your answer on its own line after \"Answer:\"."
+# Overlap check against the AIME 2025 test questions (src/benchmarks.py output).
+decontam_against = "aime"
+out_dir = "data/train/dapo_math_v1"
+
+[rlvr_ifeval]
+# allenai/RLVR-IFeval | ODC-BY (the repo also ships the AI2 ImpACT and Llama 2 licence files) | Tulu 3's
+# instruction-following RL set: 14,973 prompts, each with one IFEval-style constraint and its check.
+hf_repo = "allenai/RLVR-IFeval"
+hf_revision = "47c03c73621c4aab2b824b7818681117d662770e"   # dataset_info sha, 2026-12-23
+hf_file = "data/train-00000-of-00001.parquet"
+file_sha256 = "75f1b1f63039044034fe75d22f51f77f257a79291d0084262bb43695d4aac971"
+local_name = "rlvr-ifeval.parquet"
+# Posed with the IFEval prompt; scored by open-instruct's own checks (src/third_party/open_instruct),
+# NOT Google's IFEval checker: the set's ground truth names open-instruct functions.
+prompt = "ifeval"
+grader = "rlvr_ifeval"
+decontam_against = "ifeval"
+# The constraint sentences are templates shared by thousands of prompts, and IFEval's test prompts
+# use the same wording, so a 13-word run that occurs in more than this many training prompts is
+# boilerplate, not a copied question, and is ignored by the overlap check | 10 | judgement.
+boilerplate_min_prompts = 10
+out_dir = "data/train/rlvr_ifeval_v1"

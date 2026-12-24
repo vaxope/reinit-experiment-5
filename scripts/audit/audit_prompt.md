@@ -106,6 +106,29 @@ Read `configs/benchmarks.toml`, `src/benchmarks.py`, `src/benchmark_prompts.py`,
 - What breaks when a job is killed, resumed or scored twice?
 - Bash: quoting, `set -e`, exit statuses, variables that are unset or do not reach the job.
 
+### 7. The three-dataset training run v4 (added 2026-12-23)
+
+Training run `train_reinit_4b_dapo_v4` (`configs/train_reinit.toml`) trains on SuperGPQA + DAPO-Math-17K +
+RLVR-IFeval in equal thirds, interleaved by `src/train_prep.py` (`interleave`), slime's shuffle off, with
+4 optimizer updates per step (`--num-steps-per-rollout 4`, global batch 64 of 256 answers), 100 steps,
+8,192-token cap with the overlong penalty from 2,048, and a format rule in `src/reward.py` (`format_ok`).
+Questions come from `src/train_extra.py` (`configs/train_extra.toml`) and are scored by
+`src/benchmark_score.py` (`grade`: AIME rule for math, `rlvr_follow` with `src/third_party/open_instruct`
+for instructions). Check:
+- Is anything trained on a test set (GPQA, AIME 2025, IFEval) or validated on GPQA? Is the n-gram
+  decontamination in `train_extra.decontaminate` sound, including its boilerplate exception?
+- Does the reward path (`reward.py` -> `benchmark_score.grade`) score each dataset right, never crash a
+  rollout, and agree with `dapo_filters.py` (`sample.gar_correct`)? Can a reward hack (empty answer,
+  answer inside the analysis, multiple boxed answers, partial instruction compliance) earn reward?
+- Do `train_args.check_algorithm`/`check_data`, `check_smoke.py`, `train_report.py` and
+  `eval_trained.sbatch` (benchmark loop) still agree with 4 updates per step and the mix? Does
+  the step counting (weight version: one push per rollout) still hold?
+- Training balance on 2 rollout + 2 training GPUs (synchronous): KV cache / concurrency for 256
+  answers of up to ~10,700 tokens per step, dynamic sampling rounds, the job's time budget for
+  100 steps plus the five-benchmark evaluation (`[job]`), checkpoint disk.
+- Anything that would fail only on DeltaAI (paths, imports such as `langdetect` inside the slime
+  image, file sizes, Python version).
+
 ## Required output (Markdown only)
 
 1. **Executive summary** (at most 10 lines), including a verdict on the reinit length question.

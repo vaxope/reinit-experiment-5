@@ -62,6 +62,7 @@ FORBIDDEN_FLAGS = (
 
 ROLLOUT_MODES = ("sync",)          # accepted [hardware] rollout_mode values (see check_hardware)
 OVERLONG_MODES = ("none", "soft_punish")
+FORMAT_RULES = ("none", "single_analysis_block")   # [reward] format_rule values (src/reward.py)
 WEIGHT_TRANSPORTS = ("nccl", "disk")   # slime --update-weight-transport choices (arguments.py @ 79aa41a)
 # slime's filter on the reward value; wrong while the reward has the overlong penalty in it
 REWARD_STD_FILTERS = ("slime.rollout.filter_hub.dynamic_sampling_filters.check_reward_nonzero_std",
@@ -91,15 +92,15 @@ REQUIRED = {
     "numerics": ["accumulate_allreduce_grads_in_fp32", "attention_softmax_in_fp32",
                  "gradient_accumulation_fusion"],
     "data": ["source_dir", "prompt_mode", "shuffle_salt", "output_dir", "input_key",
-             "label_key", "metadata_key"],
-    "reward": ["rule", "correct", "incorrect"],
+             "label_key", "metadata_key", "mix"],
+    "reward": ["rule", "correct", "incorrect", "format_rule"],
     "overlong": ["mode", "buffer_len", "penalty_factor"],
     "job": ["eval_after_training", "eval_reserve_min", "min_train_min", "control_run_in_job",
-            "control_run_id", "control_max_min"],
+            "control_run_id", "control_max_min", "eval_benchmarks"],
     "smoke": ["steps", "force_max_len_groups", "eval_questions", "serve_questions", "serve_max_new_tokens"],
     "sampling": ["temperature", "top_p", "top_k", "min_p", "presence_penalty",
                  "repetition_penalty"],
-    "rollout": ["n_samples_per_prompt", "rollout_batch_size", "global_batch_size",
+    "rollout": ["n_samples_per_prompt", "rollout_batch_size", "global_batch_size", "updates_per_step",
                 "max_response_len", "max_prompt_len", "shuffle", "shuffle_seed"],
     "algorithm": ["name", "advantage_estimator", "std_normalization", "eps_clip", "eps_clip_high",
                   "per_token_loss", "dynamic_sampling", "dynamic_sampling_filter",
@@ -236,9 +237,21 @@ def check_algorithm(cfg: dict) -> None:
         raise ValueError("[algorithm] use_tis must be false (not part of DAPO)")
     if al["entropy_coef"] != 0:
         raise ValueError("[algorithm] entropy_coef must be 0 (not part of DAPO)")
-    if r["rollout_batch_size"] * r["n_samples_per_prompt"] != r["global_batch_size"]:
-        raise ValueError("questions per step x answers per question must equal global_batch_size "
-                         "(exactly one optimizer update per step)")
+    if (r["updates_per_step"] < 1
+            or r["rollout_batch_size"] * r["n_samples_per_prompt"] != r["global_batch_size"] * r["updates_per_step"]):
+        raise ValueError("questions per step x answers per question must equal global_batch_size x updates_per_step "
+                         "(each step's answers split evenly into the optimizer updates)")
+    if cfg["reward"]["format_rule"] not in FORMAT_RULES:
+        raise ValueError(f"[reward] format_rule must be one of {FORMAT_RULES}")
+    mix, known = cfg["data"]["mix"], ("supergpqa", "dapo_math", "rlvr_ifeval")
+    if "supergpqa" not in mix or set(mix) - set(known) or any(not w > 0 for w in mix.values()):
+        raise ValueError(f"[data] mix needs supergpqa and only {known}, each with a weight > 0")
+    if len(mix) > 1 and r["shuffle"]:
+        raise ValueError("[rollout] shuffle must be false with a [data] mix: slime's shuffle would undo the "
+                         "interleaving src/train_prep.py writes")
+    unknown = set(cfg["job"]["eval_benchmarks"].split()) - {"aime", "ifeval", "livecodebench", "aa_lcr"}
+    if unknown:
+        raise ValueError(f"[job] eval_benchmarks: unknown {sorted(unknown)}")
     if cfg["eval"]["max_response_len"] != r["max_response_len"]:
         raise ValueError("validation must use the training response limit")
     # src/pick_checkpoint.py picks among saved checkpoints by their validation score, and refuses
@@ -415,6 +428,12 @@ def check_data(cfg: dict, out_dir: Path) -> None:
     if checks.get("prompt_tokens_max") is None or checks["prompt_tokens_max"] > cap:
         raise ValueError(f"{out_dir}: longest prompt {checks.get('prompt_tokens_max')} tokens > [rollout] "
                          f"max_prompt_len {cap} (slime would drop it silently): {rerun}")
+    if man.get("mix") != cfg["data"]["mix"]:
+        raise ValueError(f"{out_dir} was built with the mix {man.get('mix')!r}, config says {cfg['data']['mix']!r}: {rerun}")
+    from src import benchmark_prompts
+    for name, h in man.get("benchmark_prompt_hashes", {}).items():
+        if benchmark_prompts.PROMPT_HASHES.get(name) != h:
+            raise ValueError(f"{out_dir}: the {name} prompt changed since the build (hash {h}): {rerun}")
     for split, want in man.get("outputs_sha256", {}).items():
         f = out_dir / f"{split}.jsonl"
         if not f.exists() or sha256_file(f) != want:
@@ -506,6 +525,7 @@ def build_args(cfg: dict, paths: dict) -> list[str]:
     opt("--rollout-batch-size", ro["rollout_batch_size"])
     opt("--n-samples-per-prompt", ro["n_samples_per_prompt"])
     opt("--global-batch-size", ro["global_batch_size"])
+    opt("--num-steps-per-rollout", ro["updates_per_step"])   # slime asserts gbs = batch x n / this
     opt("--rollout-max-response-len", ro["max_response_len"])
     opt("--rollout-max-prompt-len", ro["max_prompt_len"])
     opt("--rollout-temperature", s["temperature"])
@@ -639,7 +659,8 @@ def expected_resolved(cfg: dict) -> dict:
         "update_weight_transport": hw["update_weight_transport"],
         # batches and lengths
         "n_samples_per_prompt": ro["n_samples_per_prompt"], "rollout_batch_size": ro["rollout_batch_size"],
-        "global_batch_size": ro["global_batch_size"], "rollout_max_response_len": ro["max_response_len"],
+        "global_batch_size": ro["global_batch_size"], "num_steps_per_rollout": ro["updates_per_step"],
+        "rollout_max_response_len": ro["max_response_len"],
         "rollout_max_prompt_len": ro["max_prompt_len"], "eval_max_response_len": ev["max_response_len"],
         "rollout_shuffle": ro["shuffle"], "rollout_seed": ro["shuffle_seed"],
         "num_rollout": cfg["run"]["num_steps"], "seed": cfg["run"]["seed"],

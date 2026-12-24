@@ -176,3 +176,46 @@ def test_reward_marks_correctness_on_the_sample_for_the_filter(d):
     for x in (right, wrong, cut):
         run(x)
     assert right.gar_correct is True and wrong.gar_correct is False and cut.gar_correct is False
+
+
+@with_log_dir
+def test_format_rule_one_closing_tag_and_no_reopened_block(d):
+    """User, 2026-12-23: a right answer with a second </analysis> or a reopened <analysis> gets 0."""
+    assert run(sample("work\n</analysis>\nanswer: B<|im_end|>")) == 1.0
+    assert run(sample("work\n</analysis>\nanswer: B\n</analysis><|im_end|>")) == 0.0          # closed twice
+    assert run(sample("work\n</analysis>\n<analysis>\nmore\n</analysis>\nanswer: B<|im_end|>")) == 0.0
+    recs = logged(d)
+    assert [r["format_ok"] for r in recs] == [True, False, False] and recs[1]["dataset"] == "supergpqa"
+    assert reward.format_ok("x </analysis> y </analysis>", "default", "single_analysis_block")   # reinit only
+    assert reward.format_ok("x </analysis> y </analysis>", "reinit", "none")
+
+
+@with_log_dir
+def test_math_and_instruction_questions_use_their_own_scorers(d):
+    """DAPO-Math (AIME's boxed integer) and RLVR-IFeval (open-instruct's check) through the same reward."""
+    def bench(response, meta):
+        s = sample(response)
+        s.metadata = {"qid": meta.get("qid", "x"), "prompt_mode": "reinit", **meta}
+        return s
+    math = {"qid": "dapo_1", "dataset": "dapo_math", "benchmark": "aime", "fields": {"question": "q"},
+            "gold": "46", "check": None}
+    assert run(bench("work\n</analysis>\n\\boxed{46}<|im_end|>", math)) == 1.0
+    assert run(bench("work\n</analysis>\n\\boxed{45}<|im_end|>", math)) == 0.0
+    ifq = {"qid": "rlvr_ifeval_1", "dataset": "rlvr_ifeval", "benchmark": "rlvr_ifeval", "fields": {"question": "q"},
+           "gold": None, "check": {"func_name": "validate_lowercase"}}
+    assert run(bench("plan\n</analysis>\nall lower case here<|im_end|>", ifq)) == 1.0
+    assert run(bench("plan\n</analysis>\nNot Lower<|im_end|>", ifq)) == 0.0
+    assert run(bench("plan with Capitals\n</analysis>\nall lower<|im_end|>", ifq)) == 1.0     # only after </analysis>
+    bad = dict(ifq, check={"func_name": "validate_json_format"})
+    assert run(bench("plan\n</analysis>\n{not json<|im_end|>", bad)) == 0.0                   # a failing check is 0, no crash
+    assert [r["dataset"] for r in logged(d)][:2] == ["dapo_math", "dapo_math"]
+
+
+def test_a_missing_instruction_check_stops_instead_of_scoring_zero():
+    """Audit 2026-12-23: a broken checker must not silently zero the RLVR-IFeval third of training."""
+    from src.benchmark_score import rlvr_follow
+    try:
+        rlvr_follow({"func_name": "no_such_check"}, "text")
+    except KeyError:
+        return
+    raise AssertionError("an unknown check must raise")

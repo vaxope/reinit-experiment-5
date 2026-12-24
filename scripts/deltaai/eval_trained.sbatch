@@ -20,7 +20,12 @@
 #      config, exported as CONTROL_CONFIG): GPQA Diamond, 198 x 4 samples x 3 modes, the control
 #      sampling, 81,920 cap, [server] dp_size model copies. Run id eval_<run>_step<N> (generate.py
 #      refuses any pin mismatch for eval_* ids); resubmitting continues where a time limit stopped it;
-#   4. score (src/score.py: rule v3 + lenient) and the mechanical checks (src/check_run.py).
+#      Then, on the same server, the benchmarks of the training config's [job] eval_benchmarks
+#      (2026-12-23: AIME, IFEval, LiveCodeBench, AA-LCR), as the control's full run: run folders
+#      runs/<run id>_<benchmark>;
+#   4. score (src/score.py: rule v3 + lenient) and the mechanical checks (src/check_run.py); each
+#      benchmark folder through score_run.sh (LiveCodeBench programs in its sandbox). AA-LCR answers
+#      that are not an exact match wait for src/judge_lcr.py on the PC.
 #   5. if the control run ([job] control_run_id) is scored: src/compare_runs.py and
 #      src/compare_trajectories.py, written to runs/<run id>/compare_with_<control>.md and
 #      .._trajectories.md (the headline tables, from the two scored.jsonl files). Never fails the job.
@@ -103,6 +108,8 @@ fi
 
 # ---- 3
 export EVAL_MODEL_DIR="$EVAL_DIR"   # serve_and_generate.sh serves this folder; common.sh binds it
+BENCHMARKS="$(cfg_value "$CFG" job eval_benchmarks)"
+export BENCHMARKS                   # serve_and_generate.sh asks these after GPQA, on the same server
 set +e
 bash scripts/deltaai/serve_and_generate.sh --run-id "$RUN_ID" --checkpoint "$EVAL_DIR"
 GEN=$?
@@ -114,6 +121,10 @@ source scripts/deltaai/common.sh
 HF_HUB_OFFLINE=1 run python3 -m src.score "runs/$RUN_ID/generations.jsonl" --config "$CONTROL_CONFIG" --overwrite
 CHECK_RUN=0
 HF_HUB_OFFLINE=1 run python3 -m src.check_run "runs/$RUN_ID" --config "$CONTROL_CONFIG" || CHECK_RUN=$?
+for b in $BENCHMARKS; do
+  if [ ! -f "runs/${RUN_ID}_$b/generations.jsonl" ]; then echo "[eval] runs/${RUN_ID}_$b: nothing generated"; CHECK_RUN=1; continue; fi
+  bash scripts/deltaai/score_run.sh "runs/${RUN_ID}_$b" || { echo "[eval] runs/${RUN_ID}_$b: checks or scoring failed"; CHECK_RUN=1; }
+done
 if [ "$CHECK_RUN" -ne 0 ]; then echo "[eval] check_run reported problems (see above): this job will exit non-zero"; fi
 
 # ---- 5 (comparison with the control run; reported, never fatal)
